@@ -5,7 +5,8 @@ import json
 from types import SimpleNamespace
 from typing import Any
 
-from custom_components.haos_ai.advisor import Advisor
+import pytest
+
 from custom_components.haos_ai.privacy import (
     exclude_ignored_entities,
     redact_text,
@@ -51,10 +52,7 @@ def test_free_text_bearer_tokens_are_removed() -> None:
 
 
 def test_webhook_and_sensitive_query_values_are_removed() -> None:
-    value = (
-        "Call https://ha.example/api/webhook/very-secret"
-        "?token=abc&view=compact"
-    )
+    value = "Call https://ha.example/api/webhook/very-secret?token=abc&view=compact"
     cleaned, changed = redact_text(value)
     assert changed is True
     assert "very-secret" not in cleaned
@@ -243,9 +241,7 @@ def test_relative_proxy_urls_redact_sensitive_query_params() -> None:
     assert cleaned_image == "/api/image_proxy/image.doorbell?token=[REDACTED]"
     assert "s3cr3t" not in cleaned_image
 
-    absolute_url = (
-        "https://ha.example/api/webhook/very-secret?token=abc&view=compact"
-    )
+    absolute_url = "https://ha.example/api/webhook/very-secret?token=abc&view=compact"
     cleaned_abs, changed_abs = redact_text(absolute_url)
     assert changed_abs is True
     assert "very-secret" not in cleaned_abs
@@ -255,6 +251,11 @@ def test_relative_proxy_urls_redact_sensitive_query_params() -> None:
 
 
 def test_scan_baseline_withholds_ignored_ids_from_preferences() -> None:
+    # advisor.py imports Home Assistant; CI's unit job has none, and
+    # qa/context_smoke.py runs this contract against real HA there.
+    pytest.importorskip("homeassistant")
+    from custom_components.haos_ai.advisor import Advisor
+
     prefs = {
         "ignored_entities": ["person.anna"],
         "ignored_areas": ["schlafzimmer_anna"],

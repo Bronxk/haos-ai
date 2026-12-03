@@ -6,7 +6,6 @@ from typing import Any
 
 import pytest
 
-from custom_components.haos_ai.advisor import Advisor
 from custom_components.haos_ai.providers import create_provider
 from custom_components.haos_ai.providers.anthropic import AnthropicClient
 from custom_components.haos_ai.providers.base import (
@@ -121,12 +120,8 @@ def test_openai_compatible_retains_provider_reasoning_content() -> None:
     assert response.raw_assistant["reasoning_content"] == (
         "I should inspect the home summary."
     )
-    next_turn = OpenAICompatibleClient._serialize_messages(
-        [response.raw_assistant]
-    )
-    assert next_turn[0]["reasoning_content"] == (
-        "I should inspect the home summary."
-    )
+    next_turn = OpenAICompatibleClient._serialize_messages([response.raw_assistant])
+    assert next_turn[0]["reasoning_content"] == ("I should inspect the home summary.")
 
 
 class PayloadClient(OpenAICompatibleClient):
@@ -307,9 +302,7 @@ def test_provider_base_url_normalization() -> None:
     assert normalize_base_url("http://192.168.1.20:11434/v1") == (
         "http://192.168.1.20:11434/v1"
     )
-    assert normalize_base_url("http://ollama:11434/v1") == (
-        "http://ollama:11434/v1"
-    )
+    assert normalize_base_url("http://ollama:11434/v1") == ("http://ollama:11434/v1")
 
 
 def test_provider_base_url_rejects_unsafe_or_complete_routes() -> None:
@@ -375,31 +368,49 @@ class ResponsesPayloadClient(OpenAIClient):
         self.payloads: list[dict[str, Any]] = []
         self.items = [
             {
-                "type": "reasoning", "id": "reasoning-1", "summary": [],
-                "encrypted_content": "opaque-reasoning-canary", "status": "completed",
+                "type": "reasoning",
+                "id": "reasoning-1",
+                "summary": [],
+                "encrypted_content": "opaque-reasoning-canary",
+                "status": "completed",
             },
             {
-                "type": "message", "id": "message-1", "role": "assistant",
-                "status": "completed", "content": [
+                "type": "message",
+                "id": "message-1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [
                     {"type": "output_text", "text": "Inspecting.", "annotations": []}
                 ],
             },
             {
-                "type": "function_call", "id": "function-1", "call_id": "call-1",
-                "name": "inspect", "arguments": "{}", "status": "completed",
+                "type": "function_call",
+                "id": "function-1",
+                "call_id": "call-1",
+                "name": "inspect",
+                "arguments": "{}",
+                "status": "completed",
             },
         ]
 
     async def _post_json(
-        self, path: str, payload: dict[str, Any],
-        headers: dict[str, str], timeout: float
+        self,
+        path: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: float,
     ) -> dict[str, Any]:
         self.payloads.append(payload)
         if len(self.payloads) == 1:
             return {"output": self.items}
-        return {"output": [{"type": "message", "content": [
-            {"type": "output_text", "text": "Final answer"}
-        ]}]}
+        return {
+            "output": [
+                {
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "Final answer"}],
+                }
+            ]
+        }
 
 
 def test_openai_tool_loop_replays_complete_stateless_response_in_order() -> None:
@@ -409,24 +420,40 @@ def test_openai_tool_loop_replays_complete_stateless_response_in_order() -> None
         assert name == "inspect"
         return {"count": 12}
 
-    result = asyncio.run(client.run_tool_loop(
-        MESSAGES[:2], [ToolSpec("inspect", "Inspect", {
-            "type": "object", "properties": {}, "required": [],
-            "additionalProperties": False,
-        })], execute, max_tool_calls=2, timeout=1,
-    ))
+    result = asyncio.run(
+        client.run_tool_loop(
+            MESSAGES[:2],
+            [
+                ToolSpec(
+                    "inspect",
+                    "Inspect",
+                    {
+                        "type": "object",
+                        "properties": {},
+                        "required": [],
+                        "additionalProperties": False,
+                    },
+                )
+            ],
+            execute,
+            max_tool_calls=2,
+            timeout=1,
+        )
+    )
     assert result.content == "Final answer"
     assert len(client.payloads) == 2
     for payload in client.payloads:
         assert payload["store"] is False
         assert payload["include"] == ["reasoning.encrypted_content"]
     assert client.payloads[1]["input"] == [
-        *MESSAGES[:2], *client.items,
+        *MESSAGES[:2],
+        *client.items,
         {"type": "function_call_output", "call_id": "call-1", "output": '{"count":12}'},
     ]
-    assert sum(
-        item.get("type") == "function_call" for item in client.payloads[1]["input"]
-    ) == 1
+    assert (
+        sum(item.get("type") == "function_call" for item in client.payloads[1]["input"])
+        == 1
+    )
 
 
 def test_openai_limit_finalization_has_no_dangling_native_calls() -> None:
@@ -435,10 +462,15 @@ def test_openai_limit_finalization_has_no_dangling_native_calls() -> None:
     async def execute(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         return {"collected_canary": 17}
 
-    result = asyncio.run(client.run_tool_loop(
-        MESSAGES[:2], [ToolSpec("inspect", "Inspect", {"type": "object"})],
-        execute, max_tool_calls=1, timeout=1,
-    ))
+    result = asyncio.run(
+        client.run_tool_loop(
+            MESSAGES[:2],
+            [ToolSpec("inspect", "Inspect", {"type": "object"})],
+            execute,
+            max_tool_calls=1,
+            timeout=1,
+        )
+    )
     assert result.content == "Final answer"
     final = client.payloads[1]
     assert "tools" not in final
@@ -573,6 +605,10 @@ def test_provider_usage_handles_null_and_rejects_non_numeric() -> None:
 
 
 def test_chat_history_window_drops_leading_assistant_messages() -> None:
+    # advisor.py imports Home Assistant, which CI's unit job does not install.
+    pytest.importorskip("homeassistant")
+    from custom_components.haos_ai.advisor import Advisor
+
     captured_messages: list[dict[str, Any]] = []
 
     class CapturingProvider(ProviderClient):
@@ -610,9 +646,7 @@ def test_chat_history_window_drops_leading_assistant_messages() -> None:
             return {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
 
         def add_message(self, thread_id: str, message: Any) -> None:
-            thread_messages.append(
-                {"role": message.role, "content": message.content}
-            )
+            thread_messages.append({"role": message.role, "content": message.content})
 
         def get_thread(self, thread_id: str) -> list[dict[str, str]]:
             return list(thread_messages)
