@@ -230,6 +230,71 @@ async def main() -> None:
     assert after_states == before_states
     assert len(er.async_get(hass).entities) == before_entity_count
     assert len(dr.async_get(hass).devices) == before_device_count
+    # C01: ignored entity/area/label IDs must never reach outbound scan
+    # baselines or get_preferences tool results, while goals and
+    # ignored_categories remain visible to the model.
+    from custom_components.haos_ai.advisor import Advisor
+
+    hass.states.async_set("person.anna", "home", {"friendly_name": "Anna"})
+    hass.states.async_set(
+        "media_player.living",
+        "playing",
+        {
+            "friendly_name": "Living",
+            "entity_picture": (
+                "/api/media_player_proxy/media_player.living"
+                "?token=deadbeef&cache=1"
+            ),
+        },
+    )
+    hass.states.async_set(
+        "image.doorbell",
+        "2026-12-03T09:00:00+00:00",
+        {
+            "friendly_name": "Doorbell",
+            "entity_picture": "/api/image_proxy/image.doorbell?token=s3cr3t",
+            "access_token": "raw-image-token",
+        },
+    )
+    prefs = {
+        "ignored_entities": ["person.anna"],
+        "ignored_areas": ["schlafzimmer_anna"],
+        "ignored_labels": ["private_label"],
+        "ignored_categories": ["hygiene"],
+        "goals": ["energy"],
+        "dismissal_feedback": [
+            "Skip person.anna in schlafzimmer_anna (private_label)"
+        ],
+    }
+    fake_store = SimpleNamespace(
+        data={"preferences": prefs},
+        list_applied_changes=lambda: [],
+    )
+    advisor = Advisor(hass, SimpleNamespace(model="m"), fake_store, engine, "openai")
+    baseline = await advisor._async_scan_baseline()
+    baseline_json = json.dumps(baseline["payload"])
+    prefs_tool = await engine.async_execute_tool("get_preferences", {}, prefs)
+    prefs_tool_json = json.dumps(prefs_tool)
+    for leaked in ("person.anna", "schlafzimmer_anna", "private_label"):
+        assert leaked not in baseline_json, leaked
+        assert leaked not in prefs_tool_json, leaked
+    assert baseline["payload"]["preferences"]["ignored_categories"] == ["hygiene"]
+    assert baseline["payload"]["preferences"]["goals"]
+    assert prefs_tool["data"]["ignored_categories"] == ["hygiene"]
+    assert prefs_tool["data"]["goals"] == ["energy"]
+    # C09: image is a sensitive domain and relative proxy URLs redact tokens.
+    media_detail = await engine.async_execute_tool(
+        "get_entity_detail", {"entity_id": "media_player.living"}, prefs
+    )
+    assert media_detail["data"]["attributes"]["entity_picture"] == (
+        "/api/media_player_proxy/media_player.living?token=[REDACTED]&cache=1"
+    )
+    image_detail = await engine.async_execute_tool(
+        "get_entity_detail", {"entity_id": "image.doorbell"}, prefs
+    )
+    assert "entity_picture" not in image_detail["data"]["attributes"]
+    assert "access_token" not in image_detail["data"]["attributes"]
+    assert image_detail["data"]["attributes"] == {"friendly_name": "Doorbell"}
     await hass.async_stop(force=True)
     print("Context smoke test OK")
 

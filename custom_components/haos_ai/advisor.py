@@ -288,10 +288,14 @@ class Advisor:
             raw_preferences,
             include_exact_location=self.context.include_exact_location,
         )
-        preview["payload"]["preferences"] = preferences
+        preview["payload"]["preferences"] = exclude_ignored_entities(
+            preferences, excluded
+        )
         outcomes = self._applied_outcome_summary()
         if outcomes:
-            preview["payload"]["applied_outcomes"] = outcomes
+            preview["payload"]["applied_outcomes"] = exclude_ignored_entities(
+                outcomes, excluded
+            )
         preview["redactions"] = sorted(
             set(preview["redactions"]) | set(redactions)
         )

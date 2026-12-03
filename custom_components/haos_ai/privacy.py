@@ -26,19 +26,25 @@ SENSITIVE_KEY_PARTS = frozenset(
 )
 LOCATION_KEYS = frozenset(
     {
+        "coordinates",
         "gps_accuracy",
+        "lat",
         "latitude",
-        "longitude",
+        "lng",
         "location",
+        "lon",
+        "longitude",
     }
 )
 # Address-like attributes (for example from a geocoded location sensor) reveal
 # where the home or a person is just like coordinates do.
 ADDRESS_KEYS = frozenset(
     {
+        "address",
         "administrative_area",
         "areas_of_interest",
         "country",
+        "country_code",
         "destination",
         "feature_name",
         "formatted_address",
@@ -64,10 +70,11 @@ BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]+", re.I)
 SECRET_ASSIGNMENT_RE = re.compile(
     r"\b(access[_ -]?token|api[_ -]?key|password|pin|secret)"
     r"(\s*[:=]\s*)"
-    r"([^\s,;]+)",
+    r"([^\s,;&]+)",
     re.I,
 )
 URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.I)
+QUERY_PARAM_RE = re.compile(r"([?&])([A-Za-z0-9_.-]+)=([^&#\s\"'<>]*)")
 SENSITIVE_QUERY_PARTS = frozenset(
     {"access_token", "api_key", "auth", "code", "key", "secret", "sig", "token"}
 )
@@ -179,19 +186,36 @@ def _redact_url(match: re.Match[str]) -> str:
         return raw
 
 
+def _redact_query_param(match: re.Match[str]) -> str:
+    """Redact sensitive query parameter values in relative URLs and paths."""
+    sep, key, value = match.group(1), match.group(2), match.group(3)
+    if not any(part in key.casefold() for part in SENSITIVE_QUERY_PARTS):
+        return match.group(0)
+    if value in (REDACTION_MARKER, "%5BREDACTED%5D"):
+        return match.group(0)
+    return f"{sep}{key}={REDACTION_MARKER}"
+
+
 def redact_text(value: str) -> tuple[str, bool]:
     """Redact credential-like substrings inside free text."""
     updated, url_count = URL_CREDENTIALS_RE.subn(r"\1[REDACTED]@", value)
     url_updated = URL_RE.sub(_redact_url, updated)
     url_changed = url_updated != updated
     updated = url_updated
+    query_updated = QUERY_PARAM_RE.sub(_redact_query_param, updated)
+    query_changed = query_updated != updated
+    updated = query_updated
     updated, bearer_count = BEARER_RE.subn("Bearer [REDACTED]", updated)
     updated, assignment_count = SECRET_ASSIGNMENT_RE.subn(
         lambda match: f"{match.group(1)}{match.group(2)}[REDACTED]",
         updated,
     )
     return updated, bool(
-        url_count or url_changed or bearer_count or assignment_count
+        url_count
+        or url_changed
+        or query_changed
+        or bearer_count
+        or assignment_count
     )
 
 

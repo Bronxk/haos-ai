@@ -57,7 +57,7 @@ STATE_DOMAINS_WITHOUT_ROUTINES = frozenset(
         "update",
     }
 )
-SENSITIVE_DOMAINS = frozenset({"alarm_control_panel", "camera"})
+SENSITIVE_DOMAINS = frozenset({"alarm_control_panel", "camera", "image"})
 # Entity-id fragments that mark a sensor whose free-text STATE is an address
 # or place description (for example the Companion App geocoded location).
 # Plain "location" is deliberately absent: it also names presence helpers and

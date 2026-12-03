@@ -1,5 +1,11 @@
 """Privacy boundary tests."""
 
+import asyncio
+import json
+from types import SimpleNamespace
+from typing import Any
+
+from custom_components.haos_ai.advisor import Advisor
 from custom_components.haos_ai.privacy import (
     exclude_ignored_entities,
     redact_text,
@@ -198,3 +204,96 @@ def test_embedded_ignored_ids_keep_public_prefixes() -> None:
     assert cleaned["public_description"] == payload["public_description"]
     assert "key containing light.private" not in cleaned
     assert cleaned["rows"] == []
+
+
+def test_tracker_address_and_coordinates_follow_exact_location() -> None:
+    payload = {
+        "address": "Hauptstr. 5, 10115 Berlin",
+        "lat": 52.52,
+        "lon": 13.4,
+        "lng": 13.4,
+        "coordinates": [52.5, 13.4],
+        "country_code": "DE",
+        "source_type": "gps",
+    }
+    cleaned, paths = sanitize(payload, include_exact_location=False)
+    for key in ("address", "lat", "lon", "lng", "coordinates", "country_code"):
+        assert cleaned[key] == "[REDACTED]", key
+        assert key in paths
+    assert cleaned["source_type"] == "gps"
+    assert "source_type" not in paths
+
+    kept, kept_paths = sanitize(payload, include_exact_location=True)
+    assert kept == payload
+    assert kept_paths == []
+
+
+def test_relative_proxy_urls_redact_sensitive_query_params() -> None:
+    media_url = "/api/media_player_proxy/media_player.living?token=deadbeef&cache=1"
+    cleaned_media, changed_media = redact_text(media_url)
+    assert changed_media is True
+    assert cleaned_media == (
+        "/api/media_player_proxy/media_player.living?token=[REDACTED]&cache=1"
+    )
+    assert "deadbeef" not in cleaned_media
+
+    image_url = "/api/image_proxy/image.doorbell?token=s3cr3t"
+    cleaned_image, changed_image = redact_text(image_url)
+    assert changed_image is True
+    assert cleaned_image == "/api/image_proxy/image.doorbell?token=[REDACTED]"
+    assert "s3cr3t" not in cleaned_image
+
+    absolute_url = (
+        "https://ha.example/api/webhook/very-secret?token=abc&view=compact"
+    )
+    cleaned_abs, changed_abs = redact_text(absolute_url)
+    assert changed_abs is True
+    assert "very-secret" not in cleaned_abs
+    assert "abc" not in cleaned_abs
+    assert "token=%5BREDACTED%5D" in cleaned_abs
+    assert "view=compact" in cleaned_abs
+
+
+def test_scan_baseline_withholds_ignored_ids_from_preferences() -> None:
+    prefs = {
+        "ignored_entities": ["person.anna"],
+        "ignored_areas": ["schlafzimmer_anna"],
+        "ignored_labels": ["private_label"],
+        "ignored_categories": ["hygiene"],
+        "goals": ["energy"],
+        "dismissal_feedback": [
+            "Ignore person.anna in schlafzimmer_anna (private_label)"
+        ],
+    }
+
+    class FakeContext:
+        include_exact_location = False
+
+        def set_exclusions(self, preferences: dict[str, Any]) -> set[str]:
+            return (
+                set(preferences.get("ignored_entities", []))
+                | set(preferences.get("ignored_areas", []))
+                | set(preferences.get("ignored_labels", []))
+            )
+
+        async def async_baseline_preview(self) -> dict[str, Any]:
+            return {"payload": {"home_summary": {}}, "redactions": []}
+
+    store = SimpleNamespace(
+        data={"preferences": prefs},
+        list_applied_changes=lambda: [],
+    )
+    advisor = Advisor(
+        None,  # type: ignore[arg-type]
+        SimpleNamespace(model="m"),  # type: ignore[arg-type]
+        store,  # type: ignore[arg-type]
+        FakeContext(),  # type: ignore[arg-type]
+        "openai",
+    )
+
+    baseline = asyncio.run(advisor._async_scan_baseline())
+    serialized = json.dumps(baseline["payload"])
+    for leaked in ("person.anna", "schlafzimmer_anna", "private_label"):
+        assert leaked not in serialized, leaked
+    assert baseline["payload"]["preferences"]["ignored_categories"] == ["hygiene"]
+    assert baseline["payload"]["preferences"]["goals"]
