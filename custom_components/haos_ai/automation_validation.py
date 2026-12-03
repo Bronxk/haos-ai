@@ -8,6 +8,28 @@ import yaml
 
 from .models import ValidationResult
 
+# Placeholders the privacy layer puts into outbound context. A model can echo
+# them back into a draft; writing one would replace a real value (a webhook,
+# a token, an entity) in the user's automation.
+PRIVACY_PLACEHOLDERS = ("[REDACTED]", "[IGNORED]", "%5BREDACTED%5D")
+PLACEHOLDER_ERROR = (
+    "The draft contains a privacy placeholder ([REDACTED] or [IGNORED]). "
+    "Replace it with the real value before saving."
+)
+
+
+def _contains_placeholder(value: Any) -> bool:
+    if isinstance(value, str):
+        return any(marker in value for marker in PRIVACY_PLACEHOLDERS)
+    if isinstance(value, dict):
+        return any(
+            _contains_placeholder(key) or _contains_placeholder(child)
+            for key, child in value.items()
+        )
+    if isinstance(value, list | tuple):
+        return any(_contains_placeholder(child) for child in value)
+    return False
+
 
 def export_yaml(config: dict[str, Any]) -> str:
     """Export deterministic Home Assistant-friendly YAML."""
@@ -48,6 +70,10 @@ async def async_validate_automation(
 ) -> ValidationResult:
     """Validate without writing or registering an automation."""
     errors: dict[str, str] = {}
+    if _contains_placeholder(config):
+        return ValidationResult(
+            valid=False, errors={"privacy_placeholder": PLACEHOLDER_ERROR}
+        )
     if "use_blueprint" in config:
         return await _async_validate_blueprint(hass, config)
     try:

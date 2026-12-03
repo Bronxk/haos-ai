@@ -70,11 +70,14 @@ BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]+", re.I)
 SECRET_ASSIGNMENT_RE = re.compile(
     r"\b(access[_ -]?token|api[_ -]?key|password|pin|secret)"
     r"(\s*[:=]\s*)"
-    r"([^\s,;&]+)",
+    # `&` belongs to the value: a secret like "p&ssw0rd" must be withheld whole,
+    # even if that also hides the rest of a query string.
+    r"([^\s,;]+)",
     re.I,
 )
 URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.I)
-QUERY_PARAM_RE = re.compile(r"([?&])([A-Za-z0-9_.-]+)=([^&#\s\"'<>]*)")
+# Query, fragment (OAuth `#code=`) and matrix (`;token=`) parameters.
+QUERY_PARAM_RE = re.compile(r"([?&#;])([A-Za-z0-9_.-]+)=([^&#;\s\"'<>]*)")
 SENSITIVE_QUERY_PARTS = frozenset(
     {"access_token", "api_key", "auth", "code", "key", "secret", "sig", "token"}
 )

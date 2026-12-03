@@ -297,3 +297,52 @@ def test_scan_baseline_withholds_ignored_ids_from_preferences() -> None:
         assert leaked not in serialized, leaked
     assert baseline["payload"]["preferences"]["ignored_categories"] == ["hygiene"]
     assert baseline["payload"]["preferences"]["goals"]
+
+
+def test_secret_assignments_are_withheld_whole_including_ampersands() -> None:
+    for text, secret in (
+        ("password: p&ssw0rd!", "ssw0rd"),
+        ("pin=12&34", "34"),
+        ("api_key=abc&def", "def"),
+    ):
+        cleaned, changed = redact_text(text)
+        assert changed is True
+        assert secret not in cleaned, cleaned
+
+
+def test_fragment_and_matrix_params_are_redacted() -> None:
+    cleaned, changed = redact_text("/auth/callback#code=abc123&state=public")
+    assert changed is True
+    assert "abc123" not in cleaned
+    assert "state=public" in cleaned
+    cleaned, changed = redact_text("/x;token=s3cr3t")
+    assert changed is True
+    assert "s3cr3t" not in cleaned
+
+
+def test_drafts_with_privacy_placeholders_never_validate() -> None:
+    from custom_components.haos_ai.automation_validation import (
+        PLACEHOLDER_ERROR,
+        async_validate_automation,
+    )
+
+    for marker in ("[REDACTED]", "[IGNORED]", "%5BREDACTED%5D"):
+        result = asyncio.run(
+            async_validate_automation(
+                None,
+                {
+                    "alias": "Echo",
+                    "triggers": [{"trigger": "state", "entity_id": marker}],
+                    "actions": [],
+                },
+            )
+        )
+        assert result.valid is False
+        assert result.errors == {"privacy_placeholder": PLACEHOLDER_ERROR}
+    blueprint = asyncio.run(
+        async_validate_automation(
+            None,
+            {"use_blueprint": {"path": "x.yaml", "input": {"url": "?k=[REDACTED]"}}},
+        )
+    )
+    assert blueprint.errors == {"privacy_placeholder": PLACEHOLDER_ERROR}
