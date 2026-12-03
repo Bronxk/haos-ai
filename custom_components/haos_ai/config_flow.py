@@ -136,9 +136,7 @@ def _options_schema(defaults: dict[str, Any]) -> vol.Schema:
             ): _normalize_schedule_time,
             vol.Required(
                 CONF_SCHEDULE_WEEKDAY,
-                default=defaults.get(
-                    CONF_SCHEDULE_WEEKDAY, DEFAULT_SCHEDULE_WEEKDAY
-                ),
+                default=defaults.get(CONF_SCHEDULE_WEEKDAY, DEFAULT_SCHEDULE_WEEKDAY),
             ): vol.All(vol.Coerce(int), vol.Range(min=0, max=6)),
             vol.Required(
                 CONF_NOTIFY_NEW_SUGGESTIONS,
@@ -169,6 +167,10 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     VERSION = 1
     _provider: str | None = None
+    # Provider whose defaults the reconfigure form was just reset to. The next
+    # submit for that provider is a deliberate choice (for example a proxy that
+    # keeps the old URL or model name) and must not be reset again.
+    _reconfigure_reset_for: str | None = None
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -182,11 +184,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="user",
             data_schema=vol.Schema(
-                {
-                    vol.Required(
-                        CONF_PROVIDER, default=PROVIDERS[0]
-                    ): vol.In(PROVIDERS)
-                }
+                {vol.Required(CONF_PROVIDER, default=PROVIDERS[0]): vol.In(PROVIDERS)}
             ),
         )
 
@@ -225,9 +223,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         CONF_SCHEDULE: DEFAULT_SCHEDULE,
                         CONF_SCHEDULE_TIME: DEFAULT_SCHEDULE_TIME,
                         CONF_SCHEDULE_WEEKDAY: DEFAULT_SCHEDULE_WEEKDAY,
-                        CONF_NOTIFY_NEW_SUGGESTIONS: (
-                            DEFAULT_NOTIFY_NEW_SUGGESTIONS
-                        ),
+                        CONF_NOTIFY_NEW_SUGGESTIONS: (DEFAULT_NOTIFY_NEW_SUGGESTIONS),
                     },
                 )
         return self.async_show_form(
@@ -257,9 +253,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             candidate = dict(user_input)
             form_defaults = {
-                key: value
-                for key, value in candidate.items()
-                if key != CONF_API_KEY
+                key: value for key, value in candidate.items() if key != CONF_API_KEY
             }
             provider = str(candidate.get(CONF_PROVIDER, ""))
             entry_provider = str(entry.data.get(CONF_PROVIDER, ""))
@@ -273,7 +267,12 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 str(candidate.get(CONF_MODEL, "")).strip()
                 == str(entry.data.get(CONF_MODEL, "")).strip()
             )
-            if provider != entry_provider and (same_url or same_model):
+            if (
+                provider != entry_provider
+                and (same_url or same_model)
+                and provider != self._reconfigure_reset_for
+            ):
+                self._reconfigure_reset_for = provider
                 errors["base"] = "provider_changed"
                 form_defaults = {
                     CONF_PROVIDER: provider,

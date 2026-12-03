@@ -194,6 +194,25 @@ async def main() -> None:
         assert captured["data"][CONF_PROVIDER] == OTHER, captured
         assert captured["data"][CONF_BASE_URL] == DEFAULT_ENDPOINTS[OTHER], captured
 
+        # A proxy user who deliberately puts the old URL and model back after
+        # the reset is not reset again (no endless provider_changed loop).
+        count = len(validated)
+        flow, captured = make_flow(stored())
+        proxy = {
+            CONF_PROVIDER: OTHER,
+            CONF_API_KEY: "proxy-secret",
+            CONF_MODEL: "old-model",
+            CONF_BASE_URL: "https://main.example.test/v1",
+        }
+        first = await flow.async_step_reconfigure(dict(proxy))
+        assert first["errors"] == {"base": "provider_changed"}, first
+        assert len(validated) == count
+        again = await flow.async_step_reconfigure(dict(proxy))
+        assert again["type"] == "abort", again
+        assert len(validated) == count + 1
+        assert validated[-1][CONF_BASE_URL] == "https://main.example.test/v1"
+        assert captured["data"][CONF_MODEL] == "old-model", captured
+
         # Switching to a provider without a default endpoint clears base_url.
         count = len(validated)
         flow, captured = make_flow(stored())
