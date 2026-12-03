@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.5
 
 - December audit fixes (`BUG_AUDIT_2026-12-03.md`):
   - Privacy: ignored entity, area and label IDs are no longer sent to the
