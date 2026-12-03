@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sys
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from homeassistant.config_entries import ConfigEntries
@@ -29,7 +30,10 @@ from custom_components.haos_ai.context import ContextEngine  # noqa: E402
 
 
 async def main() -> None:
-    hass = HomeAssistant("/tmp/haos-ai-context")
+    # A fresh directory per run: registries written by another Home Assistant
+    # version (or labels left by an earlier run) must not leak into this one.
+    config_dir = TemporaryDirectory(prefix="haos-ai-context-")
+    hass = HomeAssistant(config_dir.name)
     hass.config_entries = ConfigEntries(hass, {})
     await hass.config_entries.async_initialize()
     await ar.async_load(hass)
@@ -346,6 +350,7 @@ async def main() -> None:
     assert private_device.id in excluded, excluded
     assert "sensor.private_device_sensor" in excluded, excluded
     await hass.async_stop(force=True)
+    config_dir.cleanup()
     print("Context smoke test OK")
 
 
