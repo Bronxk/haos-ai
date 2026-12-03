@@ -32,6 +32,7 @@
       "cannot_connect": "Could not connect to the provider",
       "invalid_auth": "The provider rejected this API key",
       "invalid_url": "Enter an HTTPS base URL without credentials, query parameters, or a complete API route. HTTP is allowed only for local endpoints",
+      "provider_changed": "Provider changed: endpoint and model were reset to the new provider's defaults. Check them, enter the key and submit again.",
       "unknown": "Unexpected error"
     },
     "abort": {

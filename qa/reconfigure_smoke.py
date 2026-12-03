@@ -19,7 +19,10 @@ from custom_components.haos_ai.const import (  # noqa: E402
     CONF_SCAN_MODEL,
     CONF_SCAN_PROFILE_ENABLED,
     CONF_SCAN_PROVIDER,
+    DEFAULT_ENDPOINTS,
+    DEFAULT_MODELS,
     DOMAIN,
+    PROVIDER_OPENAI_COMPATIBLE,
     PROVIDERS,
 )
 
@@ -117,6 +120,97 @@ async def main() -> None:
         assert result["type"] == "form", result
         assert result["errors"] == {"base": "invalid_auth"}, result
         assert not captured and len(validated) == count
+
+        # Provider switch with unchanged base_url or model: must NOT validate or
+        # send the new key to the old provider's host; resets defaults without
+        # echoing the key, and the second submit validates against the new host.
+        def schema_defaults(form_result: dict[str, Any]) -> dict[str, Any]:
+            defaults: dict[str, Any] = {}
+            for marker in form_result["data_schema"].schema:
+                defaults[marker.schema] = marker.default()
+            return defaults
+
+        for stale_payload in (
+            # Both base_url and model unchanged
+            {
+                CONF_PROVIDER: OTHER,
+                CONF_API_KEY: "new-anthropic-secret",
+                CONF_MODEL: "old-model",
+                CONF_BASE_URL: "https://main.example.test/v1",
+            },
+            # Only base_url unchanged (with cosmetic trailing slash)
+            {
+                CONF_PROVIDER: OTHER,
+                CONF_API_KEY: "new-anthropic-secret",
+                CONF_MODEL: DEFAULT_MODELS[OTHER],
+                CONF_BASE_URL: "https://main.example.test/v1/",
+            },
+            # Only model unchanged
+            {
+                CONF_PROVIDER: OTHER,
+                CONF_API_KEY: "new-anthropic-secret",
+                CONF_MODEL: "old-model",
+                CONF_BASE_URL: DEFAULT_ENDPOINTS[OTHER],
+            },
+        ):
+            count = len(validated)
+            flow, captured = make_flow(stored())
+            result = await flow.async_step_reconfigure(stale_payload)
+            assert result["type"] == "form", result
+            assert result["errors"] == {"base": "provider_changed"}, result
+            assert not captured and len(validated) == count
+            defaults = schema_defaults(result)
+            assert defaults[CONF_PROVIDER] == OTHER, defaults
+            assert defaults[CONF_BASE_URL] == DEFAULT_ENDPOINTS[OTHER], defaults
+            assert defaults[CONF_MODEL] == DEFAULT_MODELS[OTHER], defaults
+            assert defaults[CONF_API_KEY] == "", defaults
+
+        # Second submit after reset validates against the new provider endpoint.
+        count = len(validated)
+        flow, captured = make_flow(stored())
+        first = await flow.async_step_reconfigure(
+            {
+                CONF_PROVIDER: OTHER,
+                CONF_API_KEY: "new-anthropic-secret",
+                CONF_MODEL: "old-model",
+                CONF_BASE_URL: "https://main.example.test/v1",
+            }
+        )
+        assert first["errors"] == {"base": "provider_changed"}, first
+        assert len(validated) == count
+        next_defaults = schema_defaults(first)
+        second = await flow.async_step_reconfigure(
+            {
+                CONF_PROVIDER: next_defaults[CONF_PROVIDER],
+                CONF_API_KEY: "new-anthropic-secret",
+                CONF_MODEL: next_defaults[CONF_MODEL],
+                CONF_BASE_URL: next_defaults[CONF_BASE_URL],
+            }
+        )
+        assert second["type"] == "abort", second
+        assert len(validated) == count + 1
+        assert validated[-1][CONF_BASE_URL] == DEFAULT_ENDPOINTS[OTHER], validated[-1]
+        assert validated[-1][CONF_API_KEY] == "new-anthropic-secret", validated[-1]
+        assert captured["data"][CONF_PROVIDER] == OTHER, captured
+        assert captured["data"][CONF_BASE_URL] == DEFAULT_ENDPOINTS[OTHER], captured
+
+        # Switching to a provider without a default endpoint clears base_url.
+        count = len(validated)
+        flow, captured = make_flow(stored())
+        compat = await flow.async_step_reconfigure(
+            {
+                CONF_PROVIDER: PROVIDER_OPENAI_COMPATIBLE,
+                CONF_API_KEY: "compat-secret",
+                CONF_MODEL: "old-model",
+                CONF_BASE_URL: "https://main.example.test/v1",
+            }
+        )
+        assert compat["errors"] == {"base": "provider_changed"}, compat
+        assert len(validated) == count
+        compat_defaults = schema_defaults(compat)
+        assert compat_defaults[CONF_BASE_URL] == "", compat_defaults
+        assert compat_defaults[CONF_MODEL] == "", compat_defaults
+        assert compat_defaults[CONF_API_KEY] == "", compat_defaults
 
         # Provider switch with a new key: accepted, scan profile kept.
         flow, captured = make_flow(stored())

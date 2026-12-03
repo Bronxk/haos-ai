@@ -253,24 +253,39 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         defaults = dict(entry.data)
         defaults.pop(CONF_API_KEY, None)
+        form_defaults = defaults
         if user_input is not None:
             candidate = dict(user_input)
+            form_defaults = {
+                key: value
+                for key, value in candidate.items()
+                if key != CONF_API_KEY
+            }
             provider = str(candidate.get(CONF_PROVIDER, ""))
-            if not str(candidate.get(CONF_API_KEY, "")).strip():
+            entry_provider = str(entry.data.get(CONF_PROVIDER, ""))
+            try:
+                same_url = normalize_base_url(
+                    str(candidate.get(CONF_BASE_URL, ""))
+                ) == normalize_base_url(str(entry.data.get(CONF_BASE_URL, "")))
+            except ValueError:
+                same_url = False
+            same_model = (
+                str(candidate.get(CONF_MODEL, "")).strip()
+                == str(entry.data.get(CONF_MODEL, "")).strip()
+            )
+            if provider != entry_provider and (same_url or same_model):
+                errors["base"] = "provider_changed"
+                form_defaults = {
+                    CONF_PROVIDER: provider,
+                    CONF_MODEL: DEFAULT_MODELS.get(provider, ""),
+                    CONF_BASE_URL: DEFAULT_ENDPOINTS.get(provider, ""),
+                }
+            elif not str(candidate.get(CONF_API_KEY, "")).strip():
                 # An empty key keeps the stored credential, but only while the
                 # provider and endpoint stay the same: a new provider or URL needs its
                 # own key,
                 # exactly as the panel path enforces.
-                try:
-                    same_url = normalize_base_url(
-                        str(candidate.get(CONF_BASE_URL, ""))
-                    ) == normalize_base_url(str(entry.data.get(CONF_BASE_URL, "")))
-                except ValueError:
-                    same_url = False
-                if (
-                    provider == str(entry.data.get(CONF_PROVIDER, ""))
-                    and same_url
-                ):
+                if provider == entry_provider and same_url:
                     candidate[CONF_API_KEY] = entry.data[CONF_API_KEY]
                 else:
                     errors["base"] = "invalid_auth"
@@ -314,7 +329,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     )
         return self.async_show_form(
             step_id="reconfigure",
-            data_schema=_provider_schema(user_input or defaults),
+            data_schema=_provider_schema(form_defaults),
             errors=errors,
             description_placeholders={
                 "privacy": "Leave the API key empty to keep the stored key."
