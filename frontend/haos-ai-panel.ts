@@ -1202,19 +1202,21 @@ export class HaosAiPanel extends LitElement {
   }
 
   private providerChanged(provider: string): void {
-    const previous = this.overview?.provider_options.find(
-      (item) => item.id === this.providerDraft,
-    );
     const next = this.overview?.provider_options.find(
       (item) => item.id === provider,
     );
-    const usingPreviousDefault =
-      !this.modelDraft || this.modelDraft === previous?.default_model;
-    const usingPreviousEndpoint =
-      !this.baseUrlDraft || this.baseUrlDraft === previous?.default_base_url;
+    const changed = provider !== this.providerDraft;
     this.providerDraft = provider;
-    if (next && usingPreviousDefault) this.modelDraft = next.default_model;
-    if (next && usingPreviousEndpoint) this.baseUrlDraft = next.default_base_url;
+    if (next && changed) {
+      // Always start from the new provider's endpoint and model: a custom URL
+      // kept from the previous provider would receive the new provider's key.
+      // Show it, so a proxy user can deliberately put their URL back.
+      const customEndpoint =
+        !!this.baseUrlDraft && this.baseUrlDraft !== next.default_base_url;
+      this.modelDraft = next.default_model;
+      this.baseUrlDraft = next.default_base_url;
+      if (customEndpoint) this.showConnectionAdvanced = true;
+    }
     this.apiKeyDraft = "";
     this.settingsNotice = "";
   }
@@ -3086,14 +3088,16 @@ export class HaosAiPanel extends LitElement {
                     @change=${(event: Event) => {
                       const value = (event.target as HTMLSelectElement).value;
                       const next = options.find((item) => item.id === value);
+                      const changed = value !== this.scanProviderDraft;
                       this.scanProviderDraft = value;
-                      if (next) {
-                        if (!this.scanModelDraft) {
-                          this.scanModelDraft = next.default_model;
-                        }
-                        if (!this.scanBaseUrlDraft) {
-                          this.scanBaseUrlDraft = next.default_base_url;
-                        }
+                      // A switch always starts from the new provider's
+                      // endpoint and model, so the new scan key is never
+                      // validated against the previous provider's host.
+                      if (next && (changed || !this.scanModelDraft)) {
+                        this.scanModelDraft = next.default_model;
+                      }
+                      if (next && (changed || !this.scanBaseUrlDraft)) {
+                        this.scanBaseUrlDraft = next.default_base_url;
                       }
                       this.scanApiKeyDraft = "";
                       this.settingsNotice = "";

@@ -241,6 +241,60 @@ describe("haos-ai-panel", () => {
     expect(text).toContain("Not currently found");
   });
 
+  it("resets a custom endpoint and model when the provider changes, for main and scan profiles", async () => {
+    const overview = {
+      version: "1.0.5",
+      provider: "openai",
+      model: "my-proxy-model",
+      base_url: "https://proxy.example.test/v1",
+      provider_options: [
+        { id: "openai", label: "OpenAI", default_model: "gpt-6.1-sol", default_base_url: "https://api.openai.com/v1" },
+        { id: "anthropic", label: "Anthropic", default_model: "claude-sonnet-5-5", default_base_url: "https://api.anthropic.com/v1" },
+      ],
+      scan_profile: {
+        enabled: true,
+        provider: "openai",
+        model: "scan-proxy-model",
+        base_url: "https://scan-proxy.example.test/v1",
+      },
+      goal_presets: [],
+      options: { schedule: "manual", history_days: 30 },
+      suggestions: [],
+      counts: { new: 0, saved: 0, dismissed: 0 },
+      scan_runs: [],
+      preferences: {
+        goals: [], ignored_categories: [], ignored_entities: [], notes: [], quiet_hours: null,
+      },
+    };
+    const panel = document.createElement("haos-ai-panel") as any;
+    document.body.append(panel);
+    panel.hass = { connection: { sendMessagePromise: vi.fn().mockResolvedValue(overview) } };
+    await panel.updateComplete;
+    await new Promise((resolve) => window.setTimeout(resolve, 0));
+    await panel.updateComplete;
+
+    panel.providerChanged("anthropic");
+    expect(panel.baseUrlDraft).toBe("https://api.anthropic.com/v1");
+    expect(panel.modelDraft).toBe("claude-sonnet-5-5");
+    // The replaced custom endpoint is shown, so a proxy can be put back.
+    expect(panel.showConnectionAdvanced).toBe(true);
+
+    const settingsTab = [...(panel.shadowRoot?.querySelectorAll(".tabs button") ?? [])]
+      .find((button: Element) => button.textContent?.includes("Settings")) as HTMLElement;
+    settingsTab.click();
+    await panel.updateComplete;
+    const scanSelect = [...panel.shadowRoot.querySelectorAll("label")]
+      .find((label: Element) => label.textContent?.includes("Scan provider"))
+      ?.querySelector("select") as HTMLSelectElement;
+    expect(scanSelect).toBeTruthy();
+    scanSelect.value = "anthropic";
+    scanSelect.dispatchEvent(new Event("change"));
+    await panel.updateComplete;
+    expect(panel.scanProviderDraft).toBe("anthropic");
+    expect(panel.scanBaseUrlDraft).toBe("https://api.anthropic.com/v1");
+    expect(panel.scanModelDraft).toBe("claude-sonnet-5-5");
+  });
+
   it("selects DeepSeek from the connected endpoint instead of defaulting to OpenAI", async () => {
     const overview = {
       version: "1.0.2",

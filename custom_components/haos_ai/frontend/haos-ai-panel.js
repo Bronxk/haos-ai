@@ -4947,8 +4947,12 @@ var $ = class extends Ne {
 		this.selectedGoals = this.selectedGoals.includes(e) ? this.selectedGoals.filter((t) => t !== e) : [...this.selectedGoals, e], this.settingsNotice = "";
 	}
 	providerChanged(e) {
-		let t = this.overview?.provider_options.find((e) => e.id === this.providerDraft), n = this.overview?.provider_options.find((t) => t.id === e), r = !this.modelDraft || this.modelDraft === t?.default_model, i = !this.baseUrlDraft || this.baseUrlDraft === t?.default_base_url;
-		this.providerDraft = e, n && r && (this.modelDraft = n.default_model), n && i && (this.baseUrlDraft = n.default_base_url), this.apiKeyDraft = "", this.settingsNotice = "";
+		let t = this.overview?.provider_options.find((t) => t.id === e), n = e !== this.providerDraft;
+		if (this.providerDraft = e, t && n) {
+			let e = !!this.baseUrlDraft && this.baseUrlDraft !== t.default_base_url;
+			this.modelDraft = t.default_model, this.baseUrlDraft = t.default_base_url, e && (this.showConnectionAdvanced = !0);
+		}
+		this.apiKeyDraft = "", this.settingsNotice = "";
 	}
 	openClearInbox() {
 		this.filteredSuggestions.length !== 0 && (this.dialog = "clear-inbox");
@@ -6355,8 +6359,8 @@ var $ = class extends Ne {
                   <select
                     .value=${this.scanProviderDraft}
                     @change=${(t) => {
-			let n = t.target.value, r = e.find((e) => e.id === n);
-			this.scanProviderDraft = n, r && (this.scanModelDraft ||= r.default_model, this.scanBaseUrlDraft ||= r.default_base_url), this.scanApiKeyDraft = "", this.settingsNotice = "";
+			let n = t.target.value, r = e.find((e) => e.id === n), i = n !== this.scanProviderDraft;
+			this.scanProviderDraft = n, r && (i || !this.scanModelDraft) && (this.scanModelDraft = r.default_model), r && (i || !this.scanBaseUrlDraft) && (this.scanBaseUrlDraft = r.default_base_url), this.scanApiKeyDraft = "", this.settingsNotice = "";
 		}}
                   >
                     ${e.map((e) => D`
