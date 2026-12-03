@@ -19,7 +19,12 @@ jobs:
     permissions:
       contents: write
     steps:
+      # This job holds a contents:write token; keep it out of .git/config so
+      # dependency code run by the build cannot push with it. `gh` gets the
+      # token explicitly in the publish step.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.14"
@@ -27,7 +32,9 @@ jobs:
         with:
           node-version: "24"
           cache: npm
-      - run: npm ci
+      # No dependency install scripts next to the write token; the only one
+      # in the lockfile is the macOS-only optional fsevents.
+      - run: npm ci --ignore-scripts
       - run: npm run build
       - name: Verify committed panel bundle
         run: git diff --exit-code -- custom_components/haos_ai/frontend
