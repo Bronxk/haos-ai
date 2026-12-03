@@ -4561,7 +4561,10 @@ var di = [
 	"diff.identical": "The draft matches the stored automation exactly.",
 	"diff.unavailable": "The stored automation could not be read for comparison.",
 	"diff.loading": "Loading the stored automation…",
-	"action.cancel": "Cancel"
+	"action.cancel": "Cancel",
+	"draft.not_validated": "Not validated",
+	"approval.stale": "This suggestion changed since you reviewed it. Reload the current draft and review it again before approving. Local edits are discarded.",
+	"approval.reload": "Reload current draft"
 };
 function mi(e, t) {
 	let n = `component.haos_ai.common.${t.replaceAll(".", "_")}`, r = e?.localize?.(n);
@@ -4598,7 +4601,7 @@ var $ = class extends Ne {
 			update_automations: !1,
 			remove_entities: !1,
 			remove_devices: !1
-		}, this.quietStart = "22:00", this.quietEnd = "07:00", this.providerDraft = "", this.modelDraft = "", this.baseUrlDraft = "", this.apiKeyDraft = "", this.showConnectionAdvanced = !1, this.historyDays = 30, this.includeExactLocation = !1, this.schedule = "manual", this.scheduleTime = "03:00", this.scheduleWeekday = 0, this.notifyNewSuggestions = !0, this.settingsNotice = "", this.copied = !1, this.draftYaml = "", this.draftError = "", this.dialog = null, this.feedbackReason = "", this.feedbackNote = "", this.renameText = "", this.scanProfileEnabled = !1, this.scanProviderDraft = "", this.scanModelDraft = "", this.scanBaseUrlDraft = "", this.scanApiKeyDraft = "", this.diffError = "", this.diffLoading = !1, this.started = !1, this.subscription = 0, this.localRuns = 0, this.overviewRequest = 0, this.draftDirty = !1, this.validationRequest = 0, this.validationOperation = 0, this.draftVersion = 0, this.threadRequest = 0, this.threadView = 0, this.threadsRequest = 0, this.receiptRequest = 0, this.diffRequest = 0;
+		}, this.quietStart = "22:00", this.quietEnd = "07:00", this.providerDraft = "", this.modelDraft = "", this.baseUrlDraft = "", this.apiKeyDraft = "", this.showConnectionAdvanced = !1, this.historyDays = 30, this.includeExactLocation = !1, this.schedule = "manual", this.scheduleTime = "03:00", this.scheduleWeekday = 0, this.notifyNewSuggestions = !0, this.settingsNotice = "", this.copied = !1, this.draftYaml = "", this.validating = !1, this.draftError = "", this.dialog = null, this.feedbackReason = "", this.feedbackNote = "", this.renameText = "", this.scanProfileEnabled = !1, this.scanProviderDraft = "", this.scanModelDraft = "", this.scanBaseUrlDraft = "", this.scanApiKeyDraft = "", this.diffError = "", this.diffLoading = !1, this.started = !1, this.subscription = 0, this.localRuns = 0, this.overviewRequest = 0, this.draftDirty = !1, this.dialogToken = 0, this.validationRequest = 0, this.validationOperation = 0, this.draftVersion = 0, this.threadRequest = 0, this.threadView = 0, this.threadsRequest = 0, this.receiptRequest = 0, this.diffRequest = 0;
 	}
 	connectedCallback() {
 		super.connectedCallback(), this.start();
@@ -4607,7 +4610,7 @@ var $ = class extends Ne {
 		this.subscription += 1, this.unsubscribeProgress?.(), this.unsubscribeProgress = void 0, this.progressTimer && window.clearTimeout(this.progressTimer), this.progressTimer = void 0, this.started = !1, super.disconnectedCallback();
 	}
 	willUpdate(e) {
-		if (e.has("hass") && this.start(), (e.has("draftYaml") || e.has("selectedId")) && (this.draftVersion += 1, this.validationRequest += 1), e.has("selectedId")) {
+		if (e.has("hass") && this.start(), e.has("dialog") && this.dialog && (this.dialogToken += 1), (e.has("draftYaml") || e.has("selectedId")) && (this.draftVersion += 1, this.validationRequest += 1), e.has("selectedId")) {
 			this.draftApprovalRevision = this.selected?.approval_revision;
 			let e = this.selected?.automation?.yaml ?? "";
 			this.draftYaml = e, this.draftValidation = this.selected?.automation?.validation, this.draftError = "", this.draftDirty = !1;
@@ -4635,11 +4638,11 @@ var $ = class extends Ne {
 	}
 	handleProgress(e) {
 		if (this.progressTimer && window.clearTimeout(this.progressTimer), this.progressTimer = void 0, e.stage === "failed") {
-			this.progress = void 0, this.busy = !1;
+			this.progress = void 0, this.localRuns === 0 && (this.busy = !1);
 			return;
 		}
-		this.progress = e, this.busy = e.stage !== "complete", e.stage === "complete" && (this.localRuns === 0 && this.loadOverview(), this.progressTimer = window.setTimeout(() => {
-			this.progress = void 0, this.busy = !1;
+		this.progress = e, e.stage === "complete" ? this.localRuns === 0 && (this.busy = !1) : this.busy = !0, e.stage === "complete" && (this.localRuns === 0 && this.loadOverview(), this.progressTimer = window.setTimeout(() => {
+			this.progress = void 0, this.localRuns === 0 && (this.busy = !1);
 		}, 1400));
 	}
 	async call(e, t = {}) {
@@ -4664,15 +4667,29 @@ var $ = class extends Ne {
 			if (t !== this.overviewRequest) return;
 			this.overview = n, e || this.hydrateSettings(n), this.syncDraft(n), this.threads = Array.isArray(n.threads) ? n.threads : [], this.selectedId && !n.suggestions.some((e) => e.id === this.selectedId) && (this.selectedId = void 0, this.filter !== "all" && !n.suggestions.some((e) => e.status === this.filter) && (this.filter = "all")), this.error = "";
 		} catch (e) {
-			this.error = this.describeError(e);
+			t === this.overviewRequest ? this.error = this.describeError(e) : console.warn("HAOS AI: superseded overview request failed", e);
 		} finally {
-			e || (this.loading = !1);
+			!e && t === this.overviewRequest && (this.loading = !1);
 		}
 	}
 	syncDraft(e) {
 		if (!this.selectedId || this.draftDirty) return;
 		let t = e.suggestions.find((e) => e.id === this.selectedId);
-		t?.automation && (this.draftApprovalRevision = t.approval_revision, this.draftYaml = t.automation.yaml ?? "", this.draftValidation = t.automation.validation, this.draftError = "");
+		if (!t?.automation) return;
+		this.draftApprovalRevision = t.approval_revision;
+		let n = t.automation.yaml ?? "";
+		n !== this.draftYaml && (this.draftYaml = n, this.draftValidation = t.automation.validation, this.draftError = "");
+	}
+	reloadDraftFromSuggestion() {
+		if (this.dialogPending) return;
+		let e = this.selected;
+		if (e && (this.validationRequest += 1, this.draftVersion += 1, this.draftApprovalRevision = e.approval_revision, this.draftYaml = e.automation?.yaml ?? "", this.draftValidation = e.automation?.validation, this.draftError = "", this.draftDirty = !1, this.dialog === "approve-change")) {
+			let t = this.changeFor(e);
+			t && t.expectedRevision && this.canApply(t) ? (this.pendingChange = t, this.diffLines = void 0, this.diffError = "", t.kind === "update_automation" && this.loadDiff(t.targetId)) : this.closeApprovalDialog();
+		}
+	}
+	closeApprovalDialog() {
+		this.dialogPending || (this.dialog = null, this.pendingChange = void 0, this.diffLines = void 0, this.diffError = "");
 	}
 	hydrateSettings(e) {
 		let t = e.preferences;
@@ -4787,21 +4804,22 @@ var $ = class extends Ne {
 		}
 	}
 	async deleteThread() {
+		if (this.dialogPending) return;
 		this.dialogPending = !0;
-		let e = this.threadId;
+		let e = this.dialogToken, t = this.threadId;
 		this.threadView += 1, this.threadRequest += 1;
 		try {
-			await this.call("haos_ai/chat/thread/delete", { thread_id: e }), this.threadId === e && this.newThread(), await this.loadThreads();
+			await this.call("haos_ai/chat/thread/delete", { thread_id: t }), this.threadId === t && this.newThread(), await this.loadThreads();
 		} catch (e) {
 			this.error = this.describeError(e);
 		} finally {
-			this.dialogPending = !1, this.dialog = null;
+			this.dialogPending = !1, this.dialog === "delete-thread" && this.dialogToken === e && (this.dialog = null);
 		}
 	}
 	async sendChat() {
 		let e = this.chatText.trim();
 		if (!e || this.busy) return;
-		let t = this.threadId, n = this.threadView;
+		let t = this.threadId;
 		this.threadRequest += 1, this.chatText = "", this.chat = [...this.chat, {
 			id: `pending-${Date.now()}`,
 			role: "user",
@@ -4812,9 +4830,9 @@ var $ = class extends Ne {
 			await this.call("haos_ai/chat", {
 				thread_id: t,
 				text: e
-			}), t === this.threadId && n === this.threadView && await this.loadThread(), await this.loadThreads();
+			}), t === this.threadId && await this.loadThread(), await this.loadThreads();
 		} catch (e) {
-			t === this.threadId && n === this.threadView && (this.error = this.describeError(e), await this.loadThread());
+			t === this.threadId ? (this.error = this.describeError(e), await this.loadThread()) : console.warn(`HAOS AI: chat request for conversation ${t} failed after switching away`, e);
 		} finally {
 			--this.localRuns, this.busy = !1, this.progress = void 0;
 		}
@@ -4961,6 +4979,7 @@ var $ = class extends Ne {
 		}[e.kind];
 	}
 	openChangeApproval(e) {
+		if (this.dialogPending) return;
 		let t = this.changeFor(e);
 		t && t.expectedRevision && this.canApply(t) && (this.pendingChange = t, this.diffLines = void 0, this.diffError = "", this.dialog = "approve-change", t.kind === "update_automation" && this.loadDiff(t.targetId));
 	}
@@ -4985,29 +5004,32 @@ var $ = class extends Ne {
 		return this.selectedId === e.suggestionId && this.selected?.approval_revision === e.expectedRevision && !!e.expectedRevision && (e.draftYaml === void 0 || this.draftYaml === e.draftYaml && !!this.draftValidation?.valid) && (e.kind !== "update_automation" || !!e.configHash && !!this.diffLines && !this.diffLoading && !this.diffError);
 	}
 	async approveChange() {
+		if (this.dialogPending) return;
 		let e = this.pendingChange;
 		if (!e || !this.canApply(e) || !this.hass || !this.approvalCurrent(e)) return;
 		let t = e.kind === "create_automation" || e.kind === "update_automation";
-		this.dialogPending = !0, this.busy = !0, this.error = "";
+		this.dialogPending = !0;
+		let n = () => this.dialog === "approve-change" && this.pendingChange === e;
+		this.error = "";
 		try {
-			let n;
+			let r;
 			if (t) {
 				if (!this.draftValidation?.valid) throw Error("Validate the current automation draft before approval.");
-				if (n = ui(this.draftYaml), !n || typeof n != "object" || Array.isArray(n)) throw Error("Automation YAML must contain one object.");
+				if (r = ui(this.draftYaml), !r || typeof r != "object" || Array.isArray(r)) throw Error("Automation YAML must contain one object.");
 			} else if (e.kind === "remove_device" && !e.configEntryId) throw Error("The device's integration reference is missing.");
-			let r = await this.call("haos_ai/change/apply", {
+			let i = await this.call("haos_ai/change/apply", {
 				suggestion_id: e.suggestionId,
 				expected_revision: e.expectedRevision,
 				...e.configHash ? { expected_config_hash: e.configHash } : {},
 				confirm: !0,
 				operation: e.kind,
-				...t ? { config: n } : {}
+				...t ? { config: r } : {}
 			});
-			this.pendingChange = void 0, this.diffLines = void 0, this.selectedId === e.suggestionId && this.draftYaml === e.draftYaml && (this.draftDirty = !1), this.dialog = null, this.settingsNotice = "Approved change applied by Home Assistant.", await this.loadOverview(), this.tab === "activity" && await this.loadActivity(), r.reload_failed && (this.settingsNotice = "", this.error = "Automation saved, but Home Assistant reload failed. The saved automation may not be active. Reload automations manually in Home Assistant, or restart Home Assistant. Do not approve this change again.");
+			n() && (this.dialog = null, this.pendingChange = void 0, this.diffLines = void 0), this.selectedId === e.suggestionId && this.draftYaml === e.draftYaml && (this.draftDirty = !1), this.settingsNotice = "Approved change applied by Home Assistant.", await this.loadOverview(), this.tab === "activity" && await this.loadActivity(), i.reload_failed && (this.settingsNotice = "", this.error = "Automation saved, but Home Assistant reload failed. The saved automation may not be active. Reload automations manually in Home Assistant, or restart Home Assistant. Do not approve this change again.");
 		} catch (e) {
-			this.error = this.describeError(e), this.dialog = null;
+			this.error = this.describeError(e), n() && (this.dialog = null);
 		} finally {
-			this.busy = !1, this.dialogPending = !1;
+			this.dialogPending = !1;
 		}
 	}
 	get matchingEntities() {
@@ -5088,15 +5110,15 @@ var $ = class extends Ne {
 			return;
 		}
 		let s = ++this.validationOperation;
-		this.busy = !0;
+		this.validating = !0;
 		try {
 			let e = await this.call("haos_ai/automation/validate", { config: o });
 			if (!a()) return;
-			this.draftYaml = e.yaml, this.draftValidation = e.validation, this.draftDirty = !0;
+			this.draftYaml = e.yaml, this.draftValidation = e.validation, this.draftDirty = e.yaml !== (this.selected?.automation?.yaml ?? "");
 		} catch (e) {
 			a() && (this.draftError = this.describeError(e));
 		} finally {
-			s === this.validationOperation && (this.busy = !1);
+			s === this.validationOperation && (this.validating = !1);
 		}
 	}
 	async copyYaml(e = this.draftYaml) {
@@ -5398,7 +5420,7 @@ var $ = class extends Ne {
     `;
 	}
 	renderSuggestionDetail(e) {
-		let t = this.draftValidation ?? e.automation?.validation, n = this.changeFor(e), r = n ? this.canApply(n) : !1, i = !!(e.applied_at || e.applied_change_id), a = e.automation?.explanation ?? e.automation?.config?.description ?? e.summary;
+		let t = this.draftDirty ? this.draftValidation : this.draftValidation ?? e.automation?.validation, n = this.changeFor(e), r = n ? this.canApply(n) : !1, i = !!(e.applied_at || e.applied_change_id), a = e.automation?.explanation ?? e.automation?.config?.description ?? e.summary;
 		return D`
       <div class="detail-content">
         <ha-button
@@ -5445,9 +5467,9 @@ var $ = class extends Ne {
                     <p>Edit locally and validate again before copying.</p>
                   </div>
                   <span
-                    class="status-badge ${t?.valid ? "valid" : "invalid"}"
+                    class="status-badge ${t ? t.valid ? "valid" : "invalid" : "unvalidated"}"
                   >
-                    ${t?.valid ? "Validated" : "Check YAML"}
+                    ${t ? t.valid ? "Validated" : "Check YAML" : this.t("draft.not_validated")}
                   </span>
                 </div>
                 ${this.draftError ? D`<div class="inline-error" role="alert">${this.draftError}</div>` : O}
@@ -5466,7 +5488,11 @@ var $ = class extends Ne {
 		}}
                 ></textarea>
                 <div class="yaml-actions">
-                  <ha-button appearance="outlined" @click=${this.validateDraft}>
+                  <ha-button
+                    appearance="outlined"
+                    ?disabled=${this.busy || this.validating}
+                    @click=${this.validateDraft}
+                  >
                     <ha-icon icon="mdi:check-decagram-outline" slot="start"></ha-icon>
                     Validate
                   </ha-button>
@@ -5511,7 +5537,7 @@ var $ = class extends Ne {
             ${n && r && e.status !== "dismissed" && !i ? D`
                   <ha-button
                     appearance="accent"
-                    ?disabled=${this.busy || (n.kind === "create_automation" || n.kind === "update_automation") && !t?.valid}
+                    ?disabled=${this.busy || this.validating || this.dialogPending || (n.kind === "create_automation" || n.kind === "update_automation") && !t?.valid}
                     @click=${() => this.openChangeApproval(e)}
                   >
                     <ha-icon icon="mdi:shield-check-outline" slot="start"></ha-icon>
@@ -6607,18 +6633,27 @@ var $ = class extends Ne {
       `;
 		}
 		if (this.dialog === "approve-change" && this.pendingChange) {
-			let e = this.pendingChange, t = !["create_automation", "update_automation"].includes(e.kind);
+			let e = this.pendingChange, t = !["create_automation", "update_automation"].includes(e.kind), n = this.selected, r = !!n && n.id === e.suggestionId && n.approval_revision !== e.expectedRevision;
 			return D`
         <ha-adaptive-dialog
           open
           type=${t ? "alert" : O}
           header-title=${t ? "Approve removal?" : e.kind === "update_automation" ? "Approve automation update?" : "Approve automation creation?"}
           header-subtitle="Manual approval · one change"
-          @closed=${() => {
-				this.dialog = null, this.pendingChange = void 0, this.diffLines = void 0, this.diffError = "";
-			}}
+          @closed=${() => this.closeApprovalDialog()}
         >
           <div class="dialog-content approval-review">
+            ${r ? D`
+                  <div class="approval-stale" role="alert">
+                    <ha-icon icon="mdi:alert-outline"></ha-icon>
+                    <span>${this.t("approval.stale")}</span>
+                    <ha-button
+                      appearance="plain"
+                      ?disabled=${this.dialogPending}
+                      @click=${() => this.reloadDraftFromSuggestion()}
+                    >${this.t("approval.reload")}</ha-button>
+                  </div>
+                ` : O}
             <div class="approval-banner">
               <ha-icon icon="mdi:shield-check-outline"></ha-icon>
               <span>
@@ -6635,18 +6670,20 @@ var $ = class extends Ne {
             ${e.kind === "create_automation" || e.kind === "update_automation" ? D`
                   <details>
                     <summary>Inspect validated YAML</summary>
-                    <pre><code>${this.draftYaml}</code></pre>
+                    <pre><code>${e.draftYaml ?? this.draftYaml}</code></pre>
                   </details>
                 ` : D`<p class="danger-copy">Removal may be irreversible. A future scan cannot restore registry data.</p>`}
           </div>
           <div slot="footer">
-            <ha-button appearance="plain" @click=${() => {
-				this.dialog = null, this.pendingChange = void 0, this.diffLines = void 0, this.diffError = "";
-			}}>${this.t("action.cancel")}</ha-button>
+            <ha-button
+              appearance="plain"
+              ?disabled=${this.dialogPending}
+              @click=${() => this.closeApprovalDialog()}
+            >${this.t("action.cancel")}</ha-button>
             <ha-button
               variant=${t ? "danger" : O}
               appearance=${t ? "filled" : "accent"}
-              ?disabled=${this.busy || !this.approvalCurrent(e)}
+              ?disabled=${this.busy || this.dialogPending || !this.approvalCurrent(e)}
               @click=${this.approveChange}
             >${t ? "Approve & remove" : e.kind === "update_automation" ? "Approve & update" : "Approve & create"}</ha-button>
           </div>
@@ -6659,14 +6696,27 @@ var $ = class extends Ne {
         type="alert"
         header-title="Delete this conversation?"
         header-subtitle="Messages are stored only in Home Assistant"
-        @closed=${() => this.dialog = null}
+        @closed=${() => {
+			this.dialogPending || (this.dialog = null);
+		}}
       >
         <div class="dialog-content">
           <p>This removes the local thread immediately. It cannot be recovered.</p>
         </div>
         <div slot="footer">
-          <ha-button appearance="plain" @click=${() => this.dialog = null}>Cancel</ha-button>
-          <ha-button variant="danger" appearance="filled" @click=${this.deleteThread}>Delete</ha-button>
+          <ha-button
+            appearance="plain"
+            ?disabled=${this.dialogPending}
+            @click=${() => {
+			this.dialogPending || (this.dialog = null);
+		}}
+          >Cancel</ha-button>
+          <ha-button
+            variant="danger"
+            appearance="filled"
+            ?disabled=${this.dialogPending}
+            @click=${this.deleteThread}
+          >Delete</ha-button>
         </div>
       </ha-adaptive-dialog>
     `;
@@ -7807,6 +7857,29 @@ var $ = class extends Ne {
       font-size: var(--ha-font-size-s, 13px);
     }
 
+    .approval-stale {
+      padding: var(--ha-space-3, 12px);
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      align-items: start;
+      gap: var(--ha-space-2, 8px) var(--ha-space-3, 12px);
+      border: 1px solid color-mix(in srgb, var(--haos-warning) 35%, var(--haos-divider));
+      border-radius: var(--ha-border-radius-lg, 10px);
+      color: var(--haos-text);
+      background: var(--haos-warning-soft);
+      line-height: var(--ha-line-height-normal, 1.5);
+      font-size: var(--ha-font-size-s, 13px);
+    }
+
+    .approval-stale > ha-icon {
+      color: var(--haos-warning);
+    }
+
+    .approval-stale > ha-button {
+      grid-column: 2;
+      justify-self: start;
+    }
+
     .approval-settings > .approval-banner {
       margin: var(--ha-space-5, 20px);
     }
@@ -8764,6 +8837,6 @@ var $ = class extends Ne {
   `;
 	}
 };
-Q([Re({ attribute: !1 })], $.prototype, "hass", void 0), Q([Re({ attribute: !1 })], $.prototype, "panel", void 0), Q([j()], $.prototype, "overview", void 0), Q([j()], $.prototype, "tab", void 0), Q([j()], $.prototype, "filter", void 0), Q([j()], $.prototype, "selectedId", void 0), Q([j()], $.prototype, "loading", void 0), Q([j()], $.prototype, "busy", void 0), Q([j()], $.prototype, "dialogPending", void 0), Q([j()], $.prototype, "entityHighlight", void 0), Q([j()], $.prototype, "error", void 0), Q([j()], $.prototype, "preview", void 0), Q([j()], $.prototype, "progress", void 0), Q([j()], $.prototype, "chat", void 0), Q([j()], $.prototype, "chatText", void 0), Q([j()], $.prototype, "threadId", void 0), Q([j()], $.prototype, "threads", void 0), Q([j()], $.prototype, "activity", void 0), Q([j()], $.prototype, "receipt", void 0), Q([j()], $.prototype, "selectedReceiptId", void 0), Q([j()], $.prototype, "selectedGoals", void 0), Q([j()], $.prototype, "ignoredEntities", void 0), Q([j()], $.prototype, "ignoredEntityQuery", void 0), Q([j()], $.prototype, "ignoredEntityError", void 0), Q([j()], $.prototype, "ignoredDomains", void 0), Q([j()], $.prototype, "ignoredAreas", void 0), Q([j()], $.prototype, "ignoredLabels", void 0), Q([j()], $.prototype, "ignoredDomainQuery", void 0), Q([j()], $.prototype, "ignoredAreaQuery", void 0), Q([j()], $.prototype, "ignoredLabelQuery", void 0), Q([j()], $.prototype, "monthlyTokenBudget", void 0), Q([j()], $.prototype, "advisorMode", void 0), Q([j()], $.prototype, "scanDepth", void 0), Q([j()], $.prototype, "automationComplexity", void 0), Q([j()], $.prototype, "fixExistingFirst", void 0), Q([j()], $.prototype, "avoidNewHardware", void 0), Q([j()], $.prototype, "changePermissions", void 0), Q([j()], $.prototype, "quietStart", void 0), Q([j()], $.prototype, "quietEnd", void 0), Q([j()], $.prototype, "providerDraft", void 0), Q([j()], $.prototype, "modelDraft", void 0), Q([j()], $.prototype, "baseUrlDraft", void 0), Q([j()], $.prototype, "apiKeyDraft", void 0), Q([j()], $.prototype, "showConnectionAdvanced", void 0), Q([j()], $.prototype, "historyDays", void 0), Q([j()], $.prototype, "includeExactLocation", void 0), Q([j()], $.prototype, "schedule", void 0), Q([j()], $.prototype, "scheduleTime", void 0), Q([j()], $.prototype, "scheduleWeekday", void 0), Q([j()], $.prototype, "notifyNewSuggestions", void 0), Q([j()], $.prototype, "settingsNotice", void 0), Q([j()], $.prototype, "copied", void 0), Q([j()], $.prototype, "draftYaml", void 0), Q([j()], $.prototype, "draftValidation", void 0), Q([j()], $.prototype, "draftError", void 0), Q([j()], $.prototype, "dialog", void 0), Q([j()], $.prototype, "feedbackReason", void 0), Q([j()], $.prototype, "feedbackNote", void 0), Q([j()], $.prototype, "renameText", void 0), Q([j()], $.prototype, "pendingChange", void 0), Q([j()], $.prototype, "scanProfileEnabled", void 0), Q([j()], $.prototype, "scanProviderDraft", void 0), Q([j()], $.prototype, "scanModelDraft", void 0), Q([j()], $.prototype, "scanBaseUrlDraft", void 0), Q([j()], $.prototype, "scanApiKeyDraft", void 0), Q([j()], $.prototype, "diffLines", void 0), Q([j()], $.prototype, "diffError", void 0), Q([j()], $.prototype, "diffLoading", void 0), $ = Q([Fe("haos-ai-panel")], $);
+Q([Re({ attribute: !1 })], $.prototype, "hass", void 0), Q([Re({ attribute: !1 })], $.prototype, "panel", void 0), Q([j()], $.prototype, "overview", void 0), Q([j()], $.prototype, "tab", void 0), Q([j()], $.prototype, "filter", void 0), Q([j()], $.prototype, "selectedId", void 0), Q([j()], $.prototype, "loading", void 0), Q([j()], $.prototype, "busy", void 0), Q([j()], $.prototype, "dialogPending", void 0), Q([j()], $.prototype, "entityHighlight", void 0), Q([j()], $.prototype, "error", void 0), Q([j()], $.prototype, "preview", void 0), Q([j()], $.prototype, "progress", void 0), Q([j()], $.prototype, "chat", void 0), Q([j()], $.prototype, "chatText", void 0), Q([j()], $.prototype, "threadId", void 0), Q([j()], $.prototype, "threads", void 0), Q([j()], $.prototype, "activity", void 0), Q([j()], $.prototype, "receipt", void 0), Q([j()], $.prototype, "selectedReceiptId", void 0), Q([j()], $.prototype, "selectedGoals", void 0), Q([j()], $.prototype, "ignoredEntities", void 0), Q([j()], $.prototype, "ignoredEntityQuery", void 0), Q([j()], $.prototype, "ignoredEntityError", void 0), Q([j()], $.prototype, "ignoredDomains", void 0), Q([j()], $.prototype, "ignoredAreas", void 0), Q([j()], $.prototype, "ignoredLabels", void 0), Q([j()], $.prototype, "ignoredDomainQuery", void 0), Q([j()], $.prototype, "ignoredAreaQuery", void 0), Q([j()], $.prototype, "ignoredLabelQuery", void 0), Q([j()], $.prototype, "monthlyTokenBudget", void 0), Q([j()], $.prototype, "advisorMode", void 0), Q([j()], $.prototype, "scanDepth", void 0), Q([j()], $.prototype, "automationComplexity", void 0), Q([j()], $.prototype, "fixExistingFirst", void 0), Q([j()], $.prototype, "avoidNewHardware", void 0), Q([j()], $.prototype, "changePermissions", void 0), Q([j()], $.prototype, "quietStart", void 0), Q([j()], $.prototype, "quietEnd", void 0), Q([j()], $.prototype, "providerDraft", void 0), Q([j()], $.prototype, "modelDraft", void 0), Q([j()], $.prototype, "baseUrlDraft", void 0), Q([j()], $.prototype, "apiKeyDraft", void 0), Q([j()], $.prototype, "showConnectionAdvanced", void 0), Q([j()], $.prototype, "historyDays", void 0), Q([j()], $.prototype, "includeExactLocation", void 0), Q([j()], $.prototype, "schedule", void 0), Q([j()], $.prototype, "scheduleTime", void 0), Q([j()], $.prototype, "scheduleWeekday", void 0), Q([j()], $.prototype, "notifyNewSuggestions", void 0), Q([j()], $.prototype, "settingsNotice", void 0), Q([j()], $.prototype, "copied", void 0), Q([j()], $.prototype, "draftYaml", void 0), Q([j()], $.prototype, "draftValidation", void 0), Q([j()], $.prototype, "validating", void 0), Q([j()], $.prototype, "draftError", void 0), Q([j()], $.prototype, "dialog", void 0), Q([j()], $.prototype, "feedbackReason", void 0), Q([j()], $.prototype, "feedbackNote", void 0), Q([j()], $.prototype, "renameText", void 0), Q([j()], $.prototype, "pendingChange", void 0), Q([j()], $.prototype, "scanProfileEnabled", void 0), Q([j()], $.prototype, "scanProviderDraft", void 0), Q([j()], $.prototype, "scanModelDraft", void 0), Q([j()], $.prototype, "scanBaseUrlDraft", void 0), Q([j()], $.prototype, "scanApiKeyDraft", void 0), Q([j()], $.prototype, "diffLines", void 0), Q([j()], $.prototype, "diffError", void 0), Q([j()], $.prototype, "diffLoading", void 0), $ = Q([Fe("haos-ai-panel")], $);
 //#endregion
 export { $ as HaosAiPanel };

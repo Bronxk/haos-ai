@@ -379,6 +379,11 @@ const PANEL_STRINGS: Record<string, string> = {
   "diff.loading": "Loading the stored automation…",
 
   "action.cancel": "Cancel",
+
+  "draft.not_validated": "Not validated",
+  "approval.stale":
+    "This suggestion changed since you reviewed it. Reload the current draft and review it again before approving. Local edits are discarded.",
+  "approval.reload": "Reload current draft",
 };
 
 /** Read a panel string, preferring Home Assistant's translation catalog. */
@@ -509,6 +514,8 @@ export class HaosAiPanel extends LitElement {
   @state() private copied = false;
   @state() private draftYaml = "";
   @state() private draftValidation?: ValidationResult;
+  /** Validation owns this flag; it never touches the scan/chat `busy` flag. */
+  @state() private validating = false;
   @state() private draftError = "";
   @state() private dialog: Dialog = null;
   @state() private feedbackReason = "";
@@ -550,6 +557,9 @@ export class HaosAiPanel extends LitElement {
 
   protected willUpdate(changed: Map<PropertyKey, unknown>): void {
     if (changed.has("hass")) this.start();
+    // Every dialog that opens gets a new identity, so a late completion can
+    // tell whether the dialog it started from is still the one on screen.
+    if (changed.has("dialog") && this.dialog) this.dialogToken += 1;
     if (changed.has("draftYaml") || changed.has("selectedId")) {
       this.draftVersion += 1;
       this.validationRequest += 1;
@@ -597,20 +607,25 @@ export class HaosAiPanel extends LitElement {
   private handleProgress(data: ProgressEvent): void {
     if (this.progressTimer) window.clearTimeout(this.progressTimer);
     this.progressTimer = undefined;
+    // A scan or chat this panel started clears `busy` itself when its call
+    // settles; a terminal event (possibly from another tab) must not end it
+    // early. Approval and delete writes use `dialogPending`, which progress
+    // events never touch.
     if (data.stage === "failed") {
       // Terminal: never leave an open panel stuck in the busy state.
       this.progress = undefined;
-      this.busy = false;
+      if (this.localRuns === 0) this.busy = false;
       return;
     }
     this.progress = data;
-    this.busy = data.stage !== "complete";
+    if (data.stage !== "complete") this.busy = true;
+    else if (this.localRuns === 0) this.busy = false;
     if (data.stage === "complete") {
       // A scan we did not start (scheduled run, other tab) leaves our list stale.
       if (this.localRuns === 0) void this.loadOverview();
       this.progressTimer = window.setTimeout(() => {
         this.progress = undefined;
-        this.busy = false;
+        if (this.localRuns === 0) this.busy = false;
       }, 1400);
     }
   }
@@ -637,6 +652,8 @@ export class HaosAiPanel extends LitElement {
 
   private draftDirty = false;
   private draftApprovalRevision?: string;
+  /** Identity of the dialog on screen; bumped each time one opens. */
+  private dialogToken = 0;
   private validationRequest = 0;
   private validationOperation = 0;
   private draftVersion = 0;
@@ -679,9 +696,15 @@ export class HaosAiPanel extends LitElement {
       }
       this.error = "";
     } catch (error) {
-      this.error = this.describeError(error);
+      // A newer request owns the panel state; an older failure is only logged.
+      if (request === this.overviewRequest) {
+        this.error = this.describeError(error);
+      } else {
+        console.warn("HAOS AI: superseded overview request failed", error);
+      }
     } finally {
-      if (!isRefresh) this.loading = false;
+      // Only the newest request may end the loader a first load started.
+      if (!isRefresh && request === this.overviewRequest) this.loading = false;
     }
   }
 
@@ -693,9 +716,49 @@ export class HaosAiPanel extends LitElement {
     );
     if (!item?.automation) return;
     this.draftApprovalRevision = item.approval_revision;
-    this.draftYaml = item.automation.yaml ?? "";
+    const yaml = item.automation.yaml ?? "";
+    // Same text: keep the local draft and a validation the user just ran.
+    if (yaml === this.draftYaml) return;
+    this.draftYaml = yaml;
     this.draftValidation = item.automation.validation;
     this.draftError = "";
+  }
+
+  /**
+   * Discard local edits and reload the draft from the selected suggestion as
+   * it is stored now, then rebuild an open approval against that revision.
+   * It never approves anything; the user still has to press Approve.
+   */
+  private reloadDraftFromSuggestion(): void {
+    if (this.dialogPending) return;
+    const item = this.selected;
+    if (!item) return;
+    this.validationRequest += 1;
+    this.draftVersion += 1;
+    this.draftApprovalRevision = item.approval_revision;
+    this.draftYaml = item.automation?.yaml ?? "";
+    this.draftValidation = item.automation?.validation;
+    this.draftError = "";
+    this.draftDirty = false;
+    if (this.dialog === "approve-change") {
+      const change = this.changeFor(item);
+      if (change && change.expectedRevision && this.canApply(change)) {
+        this.pendingChange = change;
+        this.diffLines = undefined;
+        this.diffError = "";
+        if (change.kind === "update_automation") void this.loadDiff(change.targetId);
+      } else {
+        this.closeApprovalDialog();
+      }
+    }
+  }
+
+  private closeApprovalDialog(): void {
+    if (this.dialogPending) return;
+    this.dialog = null;
+    this.pendingChange = undefined;
+    this.diffLines = undefined;
+    this.diffError = "";
   }
 
   private hydrateSettings(overview: Overview): void {
@@ -920,7 +983,9 @@ export class HaosAiPanel extends LitElement {
   private async deleteThread(): Promise<void> {
     // Keep the dialog open, with its buttons disabled, until the call settles:
     // closing first left the user staring at an unchanged panel.
+    if (this.dialogPending) return;
     this.dialogPending = true;
+    const dialogToken = this.dialogToken;
     const threadId = this.threadId;
     this.threadView += 1;
     this.threadRequest += 1;
@@ -934,7 +999,10 @@ export class HaosAiPanel extends LitElement {
       this.error = this.describeError(error);
     } finally {
       this.dialogPending = false;
-      this.dialog = null;
+      // Close only the delete dialog this call came from, never a newer one.
+      if (this.dialog === "delete-thread" && this.dialogToken === dialogToken) {
+        this.dialog = null;
+      }
     }
   }
 
@@ -942,7 +1010,6 @@ export class HaosAiPanel extends LitElement {
     const value = this.chatText.trim();
     if (!value || this.busy) return;
     const threadId = this.threadId;
-    const view = this.threadView;
     this.threadRequest += 1;
     this.chatText = "";
     this.chat = [
@@ -963,14 +1030,19 @@ export class HaosAiPanel extends LitElement {
         thread_id: threadId,
         text: value,
       });
-      if (threadId === this.threadId && view === this.threadView) {
-        await this.loadThread();
-      }
+      // Back on the same conversation (even after A -> B -> A): show the reply.
+      // loadThread itself discards a result once the user has moved on again.
+      if (threadId === this.threadId) await this.loadThread();
       await this.loadThreads();
     } catch (error) {
-      if (threadId === this.threadId && view === this.threadView) {
+      if (threadId === this.threadId) {
         this.error = this.describeError(error);
         await this.loadThread();
+      } else {
+        console.warn(
+          `HAOS AI: chat request for conversation ${threadId} failed after switching away`,
+          error,
+        );
       }
     } finally {
       this.localRuns -= 1;
@@ -1180,6 +1252,7 @@ export class HaosAiPanel extends LitElement {
   }
 
   private openChangeApproval(item: Suggestion): void {
+    if (this.dialogPending) return;
     const change = this.changeFor(item);
     if (!change || !change.expectedRevision || !this.canApply(change)) return;
     this.pendingChange = change;
@@ -1232,13 +1305,19 @@ export class HaosAiPanel extends LitElement {
   }
 
   private async approveChange(): Promise<void> {
+    // One write at a time: a second click while one is in flight is ignored.
+    if (this.dialogPending) return;
     const change = this.pendingChange;
     if (!change || !this.canApply(change) || !this.hass || !this.approvalCurrent(change)) return;
     const isAutomation =
       change.kind === "create_automation" || change.kind === "update_automation";
     // The dialog stays up, with its buttons disabled, until the write settles.
+    // `dialogPending` (not the shared `busy` flag, which scan/chat progress
+    // events reset) is what locks it.
     this.dialogPending = true;
-    this.busy = true;
+    // Only this approval's own dialog may be closed when the write settles.
+    const ownsDialog = () =>
+      this.dialog === "approve-change" && this.pendingChange === change;
     this.error = "";
     try {
       let config: unknown;
@@ -1263,12 +1342,14 @@ export class HaosAiPanel extends LitElement {
         operation: change.kind,
         ...(isAutomation ? { config } : {}),
       });
-      this.pendingChange = undefined;
-      this.diffLines = undefined;
+      if (ownsDialog()) {
+        this.dialog = null;
+        this.pendingChange = undefined;
+        this.diffLines = undefined;
+      }
       if (this.selectedId === change.suggestionId && this.draftYaml === change.draftYaml) {
         this.draftDirty = false;
       }
-      this.dialog = null;
       this.settingsNotice = "Approved change applied by Home Assistant.";
       await this.loadOverview();
       if (this.tab === "activity") await this.loadActivity();
@@ -1278,10 +1359,10 @@ export class HaosAiPanel extends LitElement {
       }
     } catch (error) {
       this.error = this.describeError(error);
-      // Close on failure too, so the alert inside the panel is readable.
-      this.dialog = null;
+      // Close on failure too, so the alert inside the panel is readable, but
+      // only if this approval's dialog is still the one on screen.
+      if (ownsDialog()) this.dialog = null;
     } finally {
-      this.busy = false;
       this.dialogPending = false;
     }
   }
@@ -1444,7 +1525,7 @@ export class HaosAiPanel extends LitElement {
       return;
     }
     const operation = ++this.validationOperation;
-    this.busy = true;
+    this.validating = true;
     try {
       const result = await this.call<{
         validation: ValidationResult;
@@ -1453,12 +1534,18 @@ export class HaosAiPanel extends LitElement {
       if (!current()) return;
       this.draftYaml = result.yaml;
       this.draftValidation = result.validation;
-      // The validated draft is what the user is working on; keep it.
-      this.draftDirty = true;
+      // Dirty means "differs from the stored suggestion", not "was validated":
+      // validating an unedited draft must not freeze the reviewed revision.
+      // The backend stores and returns YAML from the same deterministic dump,
+      // so an unedited draft normally comes back byte-identical; if the round
+      // trip changes the text (e.g. a float like 50.0), the draft counts as
+      // edited, which is the safe side.
+      this.draftDirty =
+        result.yaml !== (this.selected?.automation?.yaml ?? "");
     } catch (error) {
       if (current()) this.draftError = this.describeError(error);
     } finally {
-      if (operation === this.validationOperation) this.busy = false;
+      if (operation === this.validationOperation) this.validating = false;
     }
   }
 
@@ -1866,7 +1953,11 @@ export class HaosAiPanel extends LitElement {
   }
 
   private renderSuggestionDetail(item: Suggestion) {
-    const validation = this.draftValidation ?? item.automation?.validation;
+    // An edited draft is only as valid as its own validation result; the
+    // stored result describes the suggestion's text, not the edit.
+    const validation = this.draftDirty
+      ? this.draftValidation
+      : this.draftValidation ?? item.automation?.validation;
     const proposedChange = this.changeFor(item);
     const changeAllowed = proposedChange
       ? this.canApply(proposedChange)
@@ -1925,9 +2016,13 @@ export class HaosAiPanel extends LitElement {
                     <p>Edit locally and validate again before copying.</p>
                   </div>
                   <span
-                    class="status-badge ${validation?.valid ? "valid" : "invalid"}"
+                    class="status-badge ${validation
+                      ? validation.valid ? "valid" : "invalid"
+                      : "unvalidated"}"
                   >
-                    ${validation?.valid ? "Validated" : "Check YAML"}
+                    ${validation
+                      ? validation.valid ? "Validated" : "Check YAML"
+                      : this.t("draft.not_validated")}
                   </span>
                 </div>
                 ${this.draftError
@@ -1957,7 +2052,11 @@ export class HaosAiPanel extends LitElement {
                   }}
                 ></textarea>
                 <div class="yaml-actions">
-                  <ha-button appearance="outlined" @click=${this.validateDraft}>
+                  <ha-button
+                    appearance="outlined"
+                    ?disabled=${this.busy || this.validating}
+                    @click=${this.validateDraft}
+                  >
                     <ha-icon icon="mdi:check-decagram-outline" slot="start"></ha-icon>
                     Validate
                   </ha-button>
@@ -2009,6 +2108,8 @@ export class HaosAiPanel extends LitElement {
                   <ha-button
                     appearance="accent"
                     ?disabled=${this.busy ||
+                    this.validating ||
+                    this.dialogPending ||
                     ((proposedChange.kind === "create_automation" ||
                       proposedChange.kind === "update_automation") &&
                       !validation?.valid)}
@@ -3348,6 +3449,13 @@ export class HaosAiPanel extends LitElement {
       const destructive = !["create_automation", "update_automation"].includes(
         change.kind,
       );
+      // The suggestion was refreshed (e.g. by a recurring scan) after this
+      // draft was reviewed. Approval stays blocked; the user decides to reload.
+      const current = this.selected;
+      const stale =
+        !!current &&
+        current.id === change.suggestionId &&
+        current.approval_revision !== change.expectedRevision;
       return html`
         <ha-adaptive-dialog
           open
@@ -3358,14 +3466,22 @@ export class HaosAiPanel extends LitElement {
               ? "Approve automation update?"
               : "Approve automation creation?"}
           header-subtitle="Manual approval · one change"
-          @closed=${() => {
-            this.dialog = null;
-            this.pendingChange = undefined;
-            this.diffLines = undefined;
-            this.diffError = "";
-          }}
+          @closed=${() => this.closeApprovalDialog()}
         >
           <div class="dialog-content approval-review">
+            ${stale
+              ? html`
+                  <div class="approval-stale" role="alert">
+                    <ha-icon icon="mdi:alert-outline"></ha-icon>
+                    <span>${this.t("approval.stale")}</span>
+                    <ha-button
+                      appearance="plain"
+                      ?disabled=${this.dialogPending}
+                      @click=${() => this.reloadDraftFromSuggestion()}
+                    >${this.t("approval.reload")}</ha-button>
+                  </div>
+                `
+              : nothing}
             <div class="approval-banner">
               <ha-icon icon="mdi:shield-check-outline"></ha-icon>
               <span>
@@ -3384,22 +3500,21 @@ export class HaosAiPanel extends LitElement {
               ? html`
                   <details>
                     <summary>Inspect validated YAML</summary>
-                    <pre><code>${this.draftYaml}</code></pre>
+                    <pre><code>${change.draftYaml ?? this.draftYaml}</code></pre>
                   </details>
                 `
               : html`<p class="danger-copy">Removal may be irreversible. A future scan cannot restore registry data.</p>`}
           </div>
           <div slot="footer">
-            <ha-button appearance="plain" @click=${() => {
-              this.dialog = null;
-              this.pendingChange = undefined;
-              this.diffLines = undefined;
-              this.diffError = "";
-            }}>${this.t("action.cancel")}</ha-button>
+            <ha-button
+              appearance="plain"
+              ?disabled=${this.dialogPending}
+              @click=${() => this.closeApprovalDialog()}
+            >${this.t("action.cancel")}</ha-button>
             <ha-button
               variant=${destructive ? "danger" : nothing}
               appearance=${destructive ? "filled" : "accent"}
-              ?disabled=${this.busy || !this.approvalCurrent(change)}
+              ?disabled=${this.busy || this.dialogPending || !this.approvalCurrent(change)}
               @click=${this.approveChange}
             >${destructive
               ? "Approve & remove"
@@ -3416,14 +3531,28 @@ export class HaosAiPanel extends LitElement {
         type="alert"
         header-title="Delete this conversation?"
         header-subtitle="Messages are stored only in Home Assistant"
-        @closed=${() => (this.dialog = null)}
+        @closed=${() => {
+          // A dismiss while the delete is in flight must not drop its state.
+          if (!this.dialogPending) this.dialog = null;
+        }}
       >
         <div class="dialog-content">
           <p>This removes the local thread immediately. It cannot be recovered.</p>
         </div>
         <div slot="footer">
-          <ha-button appearance="plain" @click=${() => (this.dialog = null)}>Cancel</ha-button>
-          <ha-button variant="danger" appearance="filled" @click=${this.deleteThread}>Delete</ha-button>
+          <ha-button
+            appearance="plain"
+            ?disabled=${this.dialogPending}
+            @click=${() => {
+              if (!this.dialogPending) this.dialog = null;
+            }}
+          >Cancel</ha-button>
+          <ha-button
+            variant="danger"
+            appearance="filled"
+            ?disabled=${this.dialogPending}
+            @click=${this.deleteThread}
+          >Delete</ha-button>
         </div>
       </ha-adaptive-dialog>
     `;
@@ -4586,6 +4715,29 @@ export class HaosAiPanel extends LitElement {
       background: var(--haos-selected);
       line-height: var(--ha-line-height-normal, 1.5);
       font-size: var(--ha-font-size-s, 13px);
+    }
+
+    .approval-stale {
+      padding: var(--ha-space-3, 12px);
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      align-items: start;
+      gap: var(--ha-space-2, 8px) var(--ha-space-3, 12px);
+      border: 1px solid color-mix(in srgb, var(--haos-warning) 35%, var(--haos-divider));
+      border-radius: var(--ha-border-radius-lg, 10px);
+      color: var(--haos-text);
+      background: var(--haos-warning-soft);
+      line-height: var(--ha-line-height-normal, 1.5);
+      font-size: var(--ha-font-size-s, 13px);
+    }
+
+    .approval-stale > ha-icon {
+      color: var(--haos-warning);
+    }
+
+    .approval-stale > ha-button {
+      grid-column: 2;
+      justify-self: start;
     }
 
     .approval-settings > .approval-banner {

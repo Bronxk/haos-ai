@@ -754,10 +754,13 @@ describe("haos-ai-panel", () => {
     const newer = panel.validateDraft();
     first.resolve({ yaml: "alias: Older\n", validation: { valid: true, errors: {} } });
     await older;
-    expect(panel.busy).toBe(true);
+    // Validation owns its own flag; the shared busy flag belongs to scans/chat.
+    expect(panel.validating).toBe(true);
+    expect(panel.busy).toBe(false);
     second.resolve({ yaml: "alias: Newer\n", validation: { valid: true, errors: {} } });
     await newer;
     expect(panel.draftYaml).toBe("alias: Newer\n");
+    expect(panel.validating).toBe(false);
     expect(panel.busy).toBe(false);
   });
 
@@ -906,6 +909,25 @@ describe("haos-ai-panel", () => {
     panel.openChangeApproval(panel.selected);
     await panel.approveChange();
     expect(send.mock.calls.some(([message]) => message.type === "haos_ai/change/apply")).toBe(false);
+    // The refused approval is no longer silent: the dialog says why and offers
+    // to reload the current suggestion, discarding the local edit.
+    await settle(panel);
+    const notice = panel.shadowRoot.querySelector(".approval-stale");
+    expect(notice?.textContent).toContain("This suggestion changed since you reviewed it");
+    expect(buttonByText(panel, "Approve & create")?.hasAttribute("disabled")).toBe(true);
+    buttonByText(panel, "Reload current draft")!.click();
+    await settle(panel);
+    expect(panel.draftYaml).toBe("alias: Hall light\ntriggers: []\nactions: []\n");
+    expect(panel.draftApprovalRevision).toBe("new-backend-revision");
+    expect(panel.pendingChange.expectedRevision).toBe("new-backend-revision");
+    expect(panel.shadowRoot.querySelector(".approval-stale")).toBeNull();
+    // Reloading never approves by itself.
+    expect(send.mock.calls.some(([message]) => message.type === "haos_ai/change/apply")).toBe(false);
+    await panel.approveChange();
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      type: "haos_ai/change/apply",
+      expected_revision: "new-backend-revision",
+    }));
   });
 
   it("warns that saved automation is not active when reload fails and preserves newer edits", async () => {
@@ -972,6 +994,393 @@ describe("haos-ai-panel", () => {
     oldHistory.resolve([{ id: "stale" }]);
     await load;
     expect(panel.chat).toEqual(stored);
+  });
+
+  /** A panel whose overview is rebuilt from `suggestions` on every request. */
+  const setupLivePanel = async (
+    suggestions: any[],
+    handler: (message: Record<string, any>) => unknown,
+    connection: Record<string, unknown> = {},
+  ) => {
+    const send = vi.fn((message: Record<string, any>) =>
+      message.type === "haos_ai/overview"
+        ? Promise.resolve(JSON.parse(JSON.stringify(makeOverview(suggestions))))
+        : handler(message));
+    const panel = document.createElement("haos-ai-panel") as any;
+    document.body.append(panel);
+    panel.hass = { connection: { sendMessagePromise: send, ...connection } };
+    await settle(panel);
+    panel.selectedId = suggestions[0]?.id;
+    await settle(panel);
+    return { panel, send };
+  };
+  const applyCalls = (send: any) =>
+    send.mock.calls.filter(([message]: any) => message.type === "haos_ai/change/apply");
+
+  it("keeps approval available after Validate then Save without an edit", async () => {
+    const suggestion: any = makeSuggestion();
+    const { panel, send } = await setupLivePanel([suggestion], (message) => {
+      if (message.type === "haos_ai/automation/validate") {
+        return Promise.resolve({ yaml: suggestion.automation.yaml, validation: { valid: true, errors: {} } });
+      }
+      if (message.type === "haos_ai/suggestion/update") {
+        // An older backend re-hashes the suggestion on a status change.
+        suggestion.status = message.status;
+        suggestion.approval_revision = "revision-after-save";
+        return Promise.resolve({});
+      }
+      return Promise.resolve({ reload_failed: false });
+    });
+    await panel.validateDraft();
+    await settle(panel);
+    expect(panel.draftDirty).toBe(false);
+    buttonByText(panel, "Save")!.click();
+    await settle(panel);
+    await settle(panel);
+    expect(panel.draftApprovalRevision).toBe("revision-after-save");
+    buttonByText(panel, "Review & create")!.click();
+    await settle(panel);
+    expect(panel.shadowRoot.querySelector(".approval-stale")).toBeNull();
+    expect(buttonByText(panel, "Approve & create")?.hasAttribute("disabled")).toBe(false);
+    await panel.approveChange();
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      type: "haos_ai/change/apply",
+      expected_revision: "revision-after-save",
+    }));
+  });
+
+  it("keeps a fresh validation result when a refresh returns the same YAML", async () => {
+    const suggestion: any = makeSuggestion({
+      automation: {
+        yaml: "alias: Hall light\ntriggers: []\nactions: []\n",
+        validation: { valid: false, errors: { triggers: "stale stored error" } },
+      },
+    });
+    const { panel } = await setupLivePanel([suggestion], () =>
+      Promise.resolve({ yaml: suggestion.automation.yaml, validation: { valid: true, errors: {} } }));
+    await panel.validateDraft();
+    await settle(panel);
+    await panel.loadOverview();
+    await settle(panel);
+    expect(panel.draftValidation.valid).toBe(true);
+    expect(panel.shadowRoot.querySelector(".yaml-section .status-badge").textContent).toContain("Validated");
+  });
+
+  it("flags a suggestion refreshed under an open approval and reloads it only on request", async () => {
+    const suggestion: any = makeSuggestion();
+    const { panel, send } = await setupLivePanel([suggestion], () => Promise.resolve({ reload_failed: false }));
+    buttonByText(panel, "Review & create")!.click();
+    await settle(panel);
+    expect(panel.shadowRoot.querySelector(".approval-stale")).toBeNull();
+    // A recurring scan refreshes the suggestion's content while the dialog is open.
+    suggestion.approval_revision = "revision-refreshed";
+    suggestion.automation = { ...suggestion.automation, yaml: "alias: Refreshed\ntriggers: []\nactions: []\n" };
+    await panel.loadOverview();
+    await settle(panel);
+    expect(panel.shadowRoot.querySelector(".approval-stale")?.textContent).toContain("This suggestion changed since you reviewed it");
+    expect(buttonByText(panel, "Approve & create")?.hasAttribute("disabled")).toBe(true);
+    await panel.approveChange();
+    expect(applyCalls(send)).toHaveLength(0);
+    buttonByText(panel, "Reload current draft")!.click();
+    await settle(panel);
+    expect(panel.dialog).toBe("approve-change");
+    expect(panel.pendingChange.expectedRevision).toBe("revision-refreshed");
+    expect(panel.pendingChange.draftYaml).toBe("alias: Refreshed\ntriggers: []\nactions: []\n");
+    expect(panel.shadowRoot.querySelector(".approval-stale")).toBeNull();
+    expect(applyCalls(send)).toHaveLength(0);
+    expect(buttonByText(panel, "Approve & create")?.hasAttribute("disabled")).toBe(false);
+  });
+
+  it("does not let a foreign progress event re-enable Approve mid-apply", async () => {
+    const apply = deferred<any>();
+    let progress: ((event: { data: Record<string, unknown> }) => void) | undefined;
+    const { panel, send } = await setupLivePanel(
+      [makeSuggestion()],
+      (message) => message.type === "haos_ai/change/apply" ? apply.promise : Promise.resolve({}),
+      { subscribeEvents: async (cb: any) => { progress = cb; return () => {}; } },
+    );
+    panel.openChangeApproval(panel.selected);
+    await settle(panel);
+    const approve = buttonByText(panel, "Approve & create")!;
+    approve.click();
+    await settle(panel);
+    expect(approve.hasAttribute("disabled")).toBe(true);
+    progress?.({ data: { stage: "failed" } });
+    await settle(panel);
+    progress?.({ data: { stage: "complete" } });
+    await settle(panel);
+    expect(approve.hasAttribute("disabled")).toBe(true);
+    expect(buttonByText(panel, "Cancel")?.hasAttribute("disabled")).toBe(true);
+    approve.click();
+    await panel.approveChange();
+    await settle(panel);
+    expect(applyCalls(send)).toHaveLength(1);
+    // Cancel and a dialog close are ignored while the write is in flight.
+    buttonByText(panel, "Cancel")!.click();
+    panel.shadowRoot.querySelector("ha-adaptive-dialog").dispatchEvent(new Event("closed"));
+    await settle(panel);
+    expect(panel.dialog).toBe("approve-change");
+    expect(panel.pendingChange).toBeDefined();
+    apply.resolve({ reload_failed: false });
+    await settle(panel);
+    await settle(panel);
+    expect(panel.dialog).toBeNull();
+    expect(panel.dialogPending).toBe(false);
+  });
+
+  it("sends a conversation delete once and locks its dialog while pending", async () => {
+    const deletion = deferred<any>();
+    const { panel, send } = await setupLivePanel([], (message) =>
+      message.type === "haos_ai/chat/thread/delete" ? deletion.promise : Promise.resolve([]));
+    panel.threadId = "A";
+    panel.dialog = "delete-thread";
+    await settle(panel);
+    buttonByText(panel, "Delete")!.click();
+    await settle(panel);
+    expect(panel.dialogPending).toBe(true);
+    expect(buttonByText(panel, "Delete")?.hasAttribute("disabled")).toBe(true);
+    expect(buttonByText(panel, "Cancel")?.hasAttribute("disabled")).toBe(true);
+    buttonByText(panel, "Delete")!.click();
+    buttonByText(panel, "Cancel")!.click();
+    panel.shadowRoot.querySelector("ha-adaptive-dialog").dispatchEvent(new Event("closed"));
+    await settle(panel);
+    expect(panel.dialog).toBe("delete-thread");
+    const deletes = send.mock.calls.filter(([message]: any) => message.type === "haos_ai/chat/thread/delete");
+    expect(deletes).toHaveLength(1);
+    deletion.resolve({ deleted: true });
+    await settle(panel);
+    await settle(panel);
+    expect(panel.dialog).toBeNull();
+  });
+
+  it("closes only the dialog a late apply or delete belongs to", async () => {
+    const apply = deferred<any>();
+    const deletion = deferred<any>();
+    const { panel } = await setupLivePanel([makeSuggestion()], (message) => {
+      if (message.type === "haos_ai/change/apply") return apply.promise;
+      if (message.type === "haos_ai/chat/thread/delete") return deletion.promise;
+      return Promise.resolve([]);
+    });
+    panel.openChangeApproval(panel.selected);
+    await settle(panel);
+    const approving = panel.approveChange();
+    await settle(panel);
+    // Something else replaced the dialog before the write settled.
+    panel.dialog = "rename";
+    await settle(panel);
+    apply.reject(new Error("late failure"));
+    await approving;
+    await settle(panel);
+    expect(panel.dialog).toBe("rename");
+    expect(panel.error).toBe("late failure");
+
+    panel.dialog = "delete-thread";
+    await settle(panel);
+    const deleting = panel.deleteThread();
+    await settle(panel);
+    panel.dialog = "rename";
+    await settle(panel);
+    deletion.resolve({ deleted: true });
+    await deleting;
+    await settle(panel);
+    expect(panel.dialog).toBe("rename");
+  });
+
+  it("keeps a newer dialog when a late apply succeeds", async () => {
+    const first = deferred<any>();
+    const second = deferred<any>();
+    let applies = 0;
+    const { panel } = await setupLivePanel([makeSuggestion()], (message) =>
+      message.type === "haos_ai/change/apply" ? (++applies === 1 ? first.promise : second.promise) : Promise.resolve([]));
+    // Another dialog replaced the approval before the write settled.
+    panel.openChangeApproval(panel.selected);
+    await settle(panel);
+    const approving = panel.approveChange();
+    await settle(panel);
+    panel.dialog = "rename";
+    await settle(panel);
+    first.resolve({ reload_failed: false });
+    await approving;
+    await settle(panel);
+    expect(panel.dialog).toBe("rename");
+
+    // A newer approval of the same kind is open when the older write succeeds.
+    panel.dialog = null;
+    panel.pendingChange = undefined;
+    await settle(panel);
+    panel.openChangeApproval(panel.selected);
+    await settle(panel);
+    const older = panel.pendingChange;
+    const approvingAgain = panel.approveChange();
+    await settle(panel);
+    const newer = { ...older };
+    panel.pendingChange = newer;
+    await settle(panel);
+    second.resolve({ reload_failed: false });
+    await approvingAgain;
+    await settle(panel);
+    expect(panel.dialog).toBe("approve-change");
+    expect(panel.pendingChange).toBe(newer);
+  });
+
+  it("does not let a foreign terminal progress event end this panel's own scan", async () => {
+    vi.useFakeTimers();
+    try {
+      const scan = deferred<any>();
+      let progress: ((event: { data: Record<string, unknown> }) => void) | undefined;
+      const send = vi.fn((message: Record<string, any>) => {
+        if (message.type === "haos_ai/overview") return Promise.resolve(makeOverview([makeSuggestion()]));
+        if (message.type === "haos_ai/scan") return scan.promise;
+        return Promise.resolve({});
+      });
+      const panel = document.createElement("haos-ai-panel") as any;
+      document.body.append(panel);
+      panel.hass = { connection: { sendMessagePromise: send, subscribeEvents: async (cb: any) => { progress = cb; return () => {}; } } };
+      await vi.advanceTimersByTimeAsync(0);
+      await panel.updateComplete;
+      const scanning = panel.runScan();
+      await panel.updateComplete;
+      expect(panel.busy).toBe(true);
+      progress?.({ data: { stage: "failed" } });
+      await panel.updateComplete;
+      expect(panel.busy).toBe(true);
+      progress?.({ data: { stage: "complete" } });
+      await vi.advanceTimersByTimeAsync(1500);
+      await panel.updateComplete;
+      expect(panel.busy).toBe(true);
+      expect(buttonByText(panel, "Run scan")?.hasAttribute("disabled")).toBe(true);
+      scan.resolve({});
+      await scanning;
+      await panel.updateComplete;
+      expect(panel.busy).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("validates without taking over a running scan's busy state", async () => {
+    const scan = deferred<any>();
+    const validation = deferred<any>();
+    const { panel } = await setupLivePanel([makeSuggestion()], (message) => {
+      if (message.type === "haos_ai/scan") return scan.promise;
+      if (message.type === "haos_ai/automation/validate") return validation.promise;
+      return Promise.resolve({});
+    });
+    const scanning = panel.runScan();
+    await settle(panel);
+    expect(panel.busy).toBe(true);
+    expect(buttonByText(panel, "Validate")?.hasAttribute("disabled")).toBe(true);
+    // Even if Validate is triggered anyway, it must not clear the scan's busy.
+    const validating = panel.validateDraft();
+    await settle(panel);
+    expect(panel.validating).toBe(true);
+    validation.resolve({ yaml: "alias: Hall light\ntriggers: []\nactions: []\n", validation: { valid: true, errors: {} } });
+    await validating;
+    await settle(panel);
+    expect(panel.validating).toBe(false);
+    expect(panel.busy).toBe(true);
+    expect(buttonByText(panel, "Run scan")?.hasAttribute("disabled")).toBe(true);
+    scan.resolve({});
+    await scanning;
+    await settle(panel);
+    expect(panel.busy).toBe(false);
+  });
+
+  it("disables Validate while a validation is in flight", async () => {
+    const validation = deferred<any>();
+    const { panel } = await setupLivePanel([makeSuggestion()], () => validation.promise);
+    expect(buttonByText(panel, "Validate")?.hasAttribute("disabled")).toBe(false);
+    const validating = panel.validateDraft();
+    await settle(panel);
+    expect(buttonByText(panel, "Validate")?.hasAttribute("disabled")).toBe(true);
+    validation.resolve({ yaml: "alias: Hall light\ntriggers: []\nactions: []\n", validation: { valid: true, errors: {} } });
+    await validating;
+    await settle(panel);
+    expect(buttonByText(panel, "Validate")?.hasAttribute("disabled")).toBe(false);
+  });
+
+  it("shows an edited draft as not validated and keeps Review consistent with Approve", async () => {
+    const { panel } = await setupLivePanel([makeSuggestion()], () =>
+      Promise.resolve({ yaml: "alias: Edited\ntriggers: []\nactions: []\n", validation: { valid: true, errors: {} } }));
+    const badge = () => panel.shadowRoot.querySelector(".yaml-section .status-badge").textContent.trim();
+    expect(badge()).toBe("Validated");
+    await editYaml(panel, "alias: Edited\ntriggers: []\nactions: []\n");
+    await settle(panel);
+    expect(badge()).toBe("Not validated");
+    expect(buttonByText(panel, "Review & create")?.hasAttribute("disabled")).toBe(true);
+    await panel.validateDraft();
+    await settle(panel);
+    expect(badge()).toBe("Validated");
+    expect(buttonByText(panel, "Review & create")?.hasAttribute("disabled")).toBe(false);
+  });
+
+  it("delivers A's reply after switching A to B and back to A", async () => {
+    const reply = deferred<any>();
+    let stored: any[] = [{ id: "u", role: "user", content: "Q" }];
+    const { panel } = await setupLivePanel([], (message) => {
+      if (message.type === "haos_ai/chat") return reply.promise;
+      if (message.type === "haos_ai/chat/thread") return Promise.resolve(message.thread_id === "A" ? [...stored] : []);
+      return Promise.resolve([]);
+    });
+    panel.threadId = "A";
+    panel.chatText = "Q";
+    const pending = panel.sendChat();
+    await panel.selectThread("B");
+    await panel.selectThread("A");
+    stored = [...stored, { id: "a", role: "assistant", content: "ANSWER" }];
+    reply.resolve({ message: stored[1] });
+    await pending;
+    await settle(panel);
+    expect(panel.chat.map((message: any) => message.id)).toEqual(["u", "a"]);
+  });
+
+  it("warns instead of silently dropping a failed reply for a conversation left behind", async () => {
+    const reply = deferred<any>();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { panel } = await setupLivePanel([], (message) =>
+        message.type === "haos_ai/chat" ? reply.promise : Promise.resolve([]));
+      panel.threadId = "A";
+      panel.chatText = "Q";
+      const pending = panel.sendChat();
+      await panel.selectThread("B");
+      reply.reject(new Error("provider down"));
+      await pending;
+      expect(panel.error).toBe("");
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("HAOS AI"), expect.any(Error));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("ignores the error and loading state of a superseded overview request", async () => {
+    const first = deferred<any>();
+    const second = deferred<any>();
+    let calls = 0;
+    const send = vi.fn((message: Record<string, any>) =>
+      message.type === "haos_ai/overview"
+        ? (++calls === 1 ? first.promise : second.promise)
+        : Promise.resolve([]));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const panel = document.createElement("haos-ai-panel") as any;
+      document.body.append(panel);
+      panel.hass = { connection: { sendMessagePromise: send } };
+      await panel.updateComplete;
+      const newer = panel.loadOverview();
+      expect(calls).toBe(2);
+      first.reject(new Error("stale failure"));
+      await settle(panel);
+      expect(panel.error).toBe("");
+      expect(panel.loading).toBe(true);
+      second.resolve(makeOverview([]));
+      await newer;
+      await settle(panel);
+      expect(panel.error).toBe("");
+      expect(panel.loading).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
 });

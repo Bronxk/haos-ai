@@ -111,6 +111,9 @@
     "diff_identical": "The draft matches the stored automation exactly.",
     "diff_unavailable": "The stored automation could not be read for comparison.",
     "diff_loading": "Loading the stored automation…",
-    "action_cancel": "Cancel"
+    "action_cancel": "Cancel",
+    "draft_not_validated": "Not validated",
+    "approval_stale": "This suggestion changed since you reviewed it. Reload the current draft and review it again before approving. Local edits are discarded.",
+    "approval_reload": "Reload current draft"
   }
 }
