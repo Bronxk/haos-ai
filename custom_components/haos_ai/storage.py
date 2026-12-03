@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -223,9 +224,44 @@ def is_assist_thread(thread_id: str) -> bool:
 class AdvisorStore:
     """Small versioned store with bounded retention."""
 
+    # Class defaults keep stores built with ``__new__`` in tests working.
+    _removed: bool = False
+    _write_lock: asyncio.Lock | None = None
+
     def __init__(self, hass: HomeAssistant) -> None:
         self._store = Store[dict[str, Any]](hass, STORAGE_VERSION, STORAGE_KEY)
         self.data = default_data()
+
+    @property
+    def removed(self) -> bool:
+        """Return whether the stored data was deleted for good."""
+        return self._removed
+
+    def _lock(self) -> asyncio.Lock:
+        if self._write_lock is None:
+            self._write_lock = asyncio.Lock()
+        return self._write_lock
+
+    async def _async_write(self) -> None:
+        """Write the data unless the store was removed.
+
+        Writes and the removal share one lock, so a write that is already in
+        the executor finishes before the file is deleted and can never
+        re-create it afterwards.
+        """
+        async with self._lock():
+            if self._removed:
+                _LOGGER.debug("Skipped saving HAOS AI data after its removal")
+                return
+            await self._store.async_save(self.data)
+
+    async def async_remove(self) -> None:
+        """Delete the stored data and refuse every later save."""
+        # Flag first, synchronously: an operation cancelled right after this
+        # call may try to save on its way out.
+        self._removed = True
+        async with self._lock():
+            await self._store.async_remove()
 
     async def async_load(self) -> None:
         loaded = await self._store.async_load()
@@ -251,7 +287,7 @@ class AdvisorStore:
         if first_backfill and isinstance(loaded, dict):
             # Persist the one-time guess and its flag right away, so a restart
             # before the next regular save cannot repeat it.
-            await self._store.async_save(self.data)
+            await self._async_write()
 
     def _migrate_applied_markers(self) -> None:
         """Backfill applied markers on suggestions approved before they existed.
@@ -287,7 +323,7 @@ class AdvisorStore:
 
     async def async_save(self) -> None:
         self._prune()
-        await self._store.async_save(self.data)
+        await self._async_write()
 
     def _prune(self) -> None:
         cutoff = datetime.now(UTC) - timedelta(days=RETENTION_DAYS)

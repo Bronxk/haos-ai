@@ -7,7 +7,7 @@ import json
 import logging
 import re
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -15,6 +15,7 @@ from homeassistant.components.automation import (
     DATA_COMPONENT as AUTOMATION_COMPONENT,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
@@ -47,6 +48,12 @@ _LOGGER = logging.getLogger(__name__)
 
 class BudgetExceededError(RuntimeError):
     """The configured monthly token budget is already spent."""
+
+
+class AdvisorStoppedError(HomeAssistantError):
+    """The advisor was stopped for good because HAOS AI was removed."""
+
+
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
 JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.I | re.S)
 SCAN_PROVIDER_TIMEOUT = 300
@@ -206,6 +213,10 @@ def _total_timeout_message(seconds: float) -> str:
 
 class Advisor:
     """Own one configured provider and all read-only workflows."""
+
+    # Class defaults keep advisors built with ``__new__`` in tests working.
+    _stopped: bool = False
+    _operation: asyncio.Task[Any] | None = None
 
     def __init__(
         self,
@@ -370,6 +381,54 @@ class Advisor:
         except Exception:
             _LOGGER.exception("Could not publish the failed progress stage")
 
+    def stop(self) -> bool:
+        """Stop for good and cancel the running scan or chat, if any.
+
+        Returns whether an operation was cancelled. Later scans and chats
+        raise ``AdvisorStoppedError`` before they contact a provider.
+        """
+        self._stopped = True
+        operation = self._operation
+        if operation is None or operation.done():
+            return False
+        operation.cancel()
+        return True
+
+    async def _async_run_operation(
+        self, operation: Coroutine[Any, Any, dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Run one scan or chat as its own task, so ``stop`` can cancel it.
+
+        Only the advisor work is cancelled, not the caller's task (a service
+        call from an automation, a WebSocket command); the caller gets an
+        ``AdvisorStoppedError`` (a ``HomeAssistantError``) instead.
+        Cancelling the caller still cancels the operation as before.
+        """
+        if self._stopped:
+            operation.close()
+            raise AdvisorStoppedError("HAOS AI was removed")
+        task = asyncio.get_running_loop().create_task(
+            operation, name="haos_ai advisor operation"
+        )
+        self._operation = task
+        try:
+            return await task
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if (
+                self._stopped
+                and task.cancelled()
+                and (current is None or not current.cancelling())
+            ):
+                _LOGGER.info("Stopped a running HAOS AI request: HAOS AI was removed")
+                raise AdvisorStoppedError(
+                    "HAOS AI was removed while this request was running"
+                ) from None
+            raise
+        finally:
+            if self._operation is task:
+                self._operation = None
+
     async def async_scan(
         self,
         progress: ProgressCallback,
@@ -378,7 +437,9 @@ class Advisor:
     ) -> dict[str, Any]:
         """Run a manual or scheduled evidence-backed scan."""
         try:
-            return await self._async_scan(progress, confirm_context=confirm_context)
+            return await self._async_run_operation(
+                self._async_scan(progress, confirm_context=confirm_context)
+            )
         except BaseException:
             await self._async_report_failure(progress)
             raise
@@ -719,7 +780,9 @@ class Advisor:
     ) -> dict[str, Any]:
         """Run one setup-aware chat turn."""
         try:
-            return await self._async_chat(thread_id, text, progress)
+            return await self._async_run_operation(
+                self._async_chat(thread_id, text, progress)
+            )
         except BaseException:
             await self._async_report_failure(progress)
             raise

@@ -6,20 +6,22 @@ import asyncio
 import inspect
 import logging
 from datetime import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from homeassistant.components import panel_custom, persistent_notification
+from homeassistant.components.frontend import DATA_PANELS, async_remove_panel
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_time_change
 
-from .advisor import Advisor
+from .advisor import Advisor, AdvisorStoppedError
 from .const import (
     CONF_BASE_URL,
     CONF_HISTORY_DAYS,
@@ -62,16 +64,14 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 PLATFORMS = (Platform.CONVERSATION,)
 
 
-async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
-    """Register integration-wide UI and APIs."""
-    frontend_dir = Path(__file__).parent / "frontend"
-    await hass.http.async_register_static_paths(
-        [
-            StaticPathConfig(
-                PANEL_ASSET_URL, str(frontend_dir / "haos-ai-panel.js"), False
-            )
-        ]
-    )
+async def _async_register_panel(hass: HomeAssistant) -> None:
+    """Register the sidebar panel unless it is already registered.
+
+    Removing the config entry removes the panel; adding HAOS AI again without
+    a restart does not run ``async_setup`` again, so entry setup calls this too.
+    """
+    if PANEL_URL in hass.data.get(DATA_PANELS, {}):
+        return
     # Registering through panel_custom keeps the panel config in step with the
     # frontend: it writes the `trust_external` key the frontend actually reads,
     # instead of a hand-built dict that can drift. `handle_safe_area` is left at
@@ -91,6 +91,19 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
     )
     if inspect.isawaitable(registered):
         await registered
+
+
+async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
+    """Register integration-wide UI and APIs."""
+    frontend_dir = Path(__file__).parent / "frontend"
+    await hass.http.async_register_static_paths(
+        [
+            StaticPathConfig(
+                PANEL_ASSET_URL, str(frontend_dir / "haos-ai-panel.js"), False
+            )
+        ]
+    )
+    await _async_register_panel(hass)
     async_register_websocket(hass)
 
     async def handle_scan(call: ServiceCall) -> None:
@@ -145,6 +158,14 @@ def _parse_time(value: str) -> time:
         return time(hour=3)
 
 
+def _entry_gone(hass: HomeAssistant, runtime: HaosAIRuntime) -> bool:
+    """Return whether the runtime's config entry was removed."""
+    return (
+        runtime.removed
+        or hass.config_entries.async_get_entry(runtime.entry.entry_id) is None
+    )
+
+
 def _configure_schedule(hass: HomeAssistant, runtime: HaosAIRuntime) -> None:
     if runtime.unsubscribe_schedule:
         runtime.unsubscribe_schedule()
@@ -163,6 +184,9 @@ def _configure_schedule(hass: HomeAssistant, runtime: HaosAIRuntime) -> None:
             )
         ):
             return
+        if _entry_gone(hass, runtime):
+            _LOGGER.info("Scheduled HAOS AI scan skipped: the integration was removed")
+            return
         if runtime.closing or runtime.operation_lock.locked():
             _LOGGER.warning("Scheduled scan skipped: another operation is running")
             return
@@ -172,7 +196,12 @@ def _configure_schedule(hass: HomeAssistant, runtime: HaosAIRuntime) -> None:
 
         try:
             async with runtime.operation_lock:
-                if runtime.closing or hass.data.get(DOMAIN) is not runtime:
+                if (
+                    runtime.closing
+                    or hass.data.get(DOMAIN) is not runtime
+                    or _entry_gone(hass, runtime)
+                ):
+                    _LOGGER.debug("Scheduled HAOS AI scan skipped: unloading")
                     return
                 result = await runtime.advisor.async_scan(
                     progress, confirm_context=True
@@ -195,6 +224,8 @@ def _configure_schedule(hass: HomeAssistant, runtime: HaosAIRuntime) -> None:
                     title="HAOS AI scan complete",
                     notification_id=f"{DOMAIN}_new_suggestions",
                 )
+        except AdvisorStoppedError:
+            _LOGGER.info("Scheduled HAOS AI scan stopped: the integration was removed")
         except Exception:
             _LOGGER.exception("Scheduled HAOS AI scan failed")
 
@@ -259,7 +290,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         advisor=advisor,
         store=store,
     )
+    runtime.operation_lock.on_release = partial(
+        _async_operation_released, hass, runtime
+    )
     hass.data[DOMAIN] = runtime
+    # Removing the entry removes the panel; re-adding it needs it back.
+    await _async_register_panel(hass)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     _configure_schedule(hass, runtime)
     entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
@@ -267,7 +303,89 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    await hass.config_entries.async_reload(entry.entry_id)
+    """Apply saved settings by reloading, or once the running operation ends.
+
+    Reloading while an operation holds the lock would make the unload wait and
+    then fail, leaving the entry in a failed-unload state with the old
+    settings. Instead the reload is deferred to the release of the lock.
+    """
+    runtime = hass.data.get(DOMAIN)
+    if not isinstance(runtime, HaosAIRuntime) or runtime.entry.entry_id != (
+        entry.entry_id
+    ):
+        await hass.config_entries.async_reload(entry.entry_id)
+        return
+    if runtime.removed:
+        return
+    # No new operation may start between this check and the unload.
+    runtime.closing = True
+    if runtime.operation_lock.locked():
+        runtime.reload_pending = True
+        _LOGGER.info(
+            "HAOS AI settings were saved while an operation is running; "
+            "they apply as soon as it ends"
+        )
+        return
+    try:
+        await hass.config_entries.async_reload(entry.entry_id)
+    finally:
+        if hass.data.get(DOMAIN) is runtime and not runtime.reload_pending:
+            runtime.closing = runtime.removed
+
+
+@callback
+def _async_operation_released(hass: HomeAssistant, runtime: HaosAIRuntime) -> None:
+    """Reload once after an operation ends if settings were saved meanwhile."""
+    if not runtime.reload_pending:
+        return
+    runtime.reload_pending = False
+    entry_id = runtime.entry.entry_id
+    if (
+        runtime.removed
+        or hass.data.get(DOMAIN) is not runtime
+        or hass.config_entries.async_get_entry(entry_id) is None
+    ):
+        return
+    _LOGGER.info("Applying HAOS AI settings saved during the finished operation")
+    hass.config_entries.async_schedule_reload(entry_id)
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Delete HAOS AI's data and leave no live runtime behind.
+
+    Home Assistant deletes the entry even when the unload was refused because
+    an operation outlived ``UNLOAD_WAIT_SECONDS``. The runtime is then still
+    loaded, so it is shut down here for good: the schedule stops, the running
+    scan or chat is cancelled and the stored data cannot be written again.
+    """
+    runtime = hass.data.get(DOMAIN)
+    if isinstance(runtime, HaosAIRuntime) and runtime.entry.entry_id == (
+        entry.entry_id
+    ):
+        _LOGGER.warning(
+            "HAOS AI was removed while still loaded; stopping its running operation"
+        )
+        runtime.removed = True
+        runtime.closing = True
+        runtime.reload_pending = False
+        runtime.operation_lock.on_release = None
+        if runtime.unsubscribe_schedule:
+            runtime.unsubscribe_schedule()
+            runtime.unsubscribe_schedule = None
+        hass.data.pop(DOMAIN, None)
+        if runtime.advisor.stop():
+            _LOGGER.info("Cancelled the running HAOS AI operation")
+        # Delete the data before anything else awaits, so the cancelled
+        # operation's cleanup cannot write it again in between.
+        await runtime.store.async_remove()
+        try:
+            if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+                _LOGGER.warning("Could not unload the removed HAOS AI Assist agent")
+        except Exception:
+            _LOGGER.exception("Could not unload the removed HAOS AI Assist agent")
+    else:
+        await AdvisorStore(hass).async_remove()
+    async_remove_panel(hass, PANEL_URL, warn_if_unknown=False)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
