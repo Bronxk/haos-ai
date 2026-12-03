@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.6
 
 - Removing HAOS AI now cleans up: the scan schedule stops, a running scan or
   chat is cancelled, the stored suggestions, chats and history
