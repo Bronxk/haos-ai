@@ -719,6 +719,8 @@ class Advisor:
         await self.store.async_save()
         self.context.outbound_trace.clear()
         history = self.store.get_thread(thread_id)[-20:]
+        while history and history[0].get("role") != "user":
+            history.pop(0)
         messages = [{"role": "system", "content": SYSTEM_PROMPT}]
         chat_redactions: list[str] = []
         for item in history:

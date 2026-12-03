@@ -11,6 +11,7 @@ from .base import (
     ProviderResponseError,
     ToolCall,
     ToolSpec,
+    parse_usage_int,
 )
 
 
@@ -116,8 +117,8 @@ class OpenAIClient(ProviderClient):
             content="".join(content_parts),
             tool_calls=calls,
             usage={
-                "input_tokens": int(usage.get("input_tokens", 0)),
-                "output_tokens": int(usage.get("output_tokens", 0)),
+                "input_tokens": parse_usage_int(usage, "input_tokens"),
+                "output_tokens": parse_usage_int(usage, "output_tokens"),
             },
             raw_assistant={
                 "role": "assistant",

@@ -6,7 +6,7 @@ import ipaddress
 import json
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -86,6 +86,21 @@ class ProviderRateLimitError(ProviderError):
 
 class ProviderResponseError(ProviderError):
     """Provider response could not be understood."""
+
+
+def parse_usage_int(usage: Mapping[str, Any], field: str) -> int:
+    """Parse a provider token-usage count, treating missing or null as 0."""
+    raw = usage.get(field)
+    if raw is None:
+        return 0
+    if isinstance(raw, bool):
+        raise ProviderResponseError(f"Invalid provider usage field {field!r}")
+    try:
+        return int(raw)
+    except (TypeError, ValueError) as err:
+        raise ProviderResponseError(
+            f"Invalid provider usage field {field!r}"
+        ) from err
 
 
 @dataclass(slots=True)

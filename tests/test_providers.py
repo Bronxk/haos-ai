@@ -1,14 +1,19 @@
 """Provider message conversion tests."""
 
 import asyncio
+from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
+from custom_components.haos_ai.advisor import Advisor
 from custom_components.haos_ai.providers import create_provider
 from custom_components.haos_ai.providers.anthropic import AnthropicClient
 from custom_components.haos_ai.providers.base import (
     ProviderClient,
     ProviderError,
     ProviderResponse,
+    ProviderResponseError,
     ToolCall,
     ToolSpec,
     normalize_base_url,
@@ -443,3 +448,215 @@ def test_openai_limit_finalization_has_no_dangling_native_calls() -> None:
     )
     assert "collected_canary" in final["input"][-1]["content"]
     assert "opaque-reasoning-canary" not in str(final)
+
+
+def test_provider_usage_handles_null_and_rejects_non_numeric() -> None:
+    class FakeOpenAI(OpenAIClient):
+        def __init__(self, body: dict[str, Any]) -> None:
+            super().__init__(None, "k", "https://api.openai.com/v1", "m")
+            self._body = body
+
+        async def _post_json(
+            self,
+            path: str,
+            payload: dict[str, Any],
+            headers: dict[str, str],
+            timeout: float,
+        ) -> dict[str, Any]:
+            return self._body
+
+    class FakeAnthropic(AnthropicClient):
+        def __init__(self, body: dict[str, Any]) -> None:
+            super().__init__(None, "k", "https://api.anthropic.com", "m")
+            self._body = body
+
+        async def _post_json(
+            self,
+            path: str,
+            payload: dict[str, Any],
+            headers: dict[str, str],
+            timeout: float,
+        ) -> dict[str, Any]:
+            return self._body
+
+    class FakeCompatible(OpenAICompatibleClient):
+        def __init__(self, body: dict[str, Any]) -> None:
+            super().__init__(None, "k", "https://api.example.test", "m")
+            self._body = body
+
+        async def _post_json(
+            self,
+            path: str,
+            payload: dict[str, Any],
+            headers: dict[str, str],
+            timeout: float,
+        ) -> dict[str, Any]:
+            return self._body
+
+    null_cases = [
+        (
+            FakeOpenAI(
+                {
+                    "output": [
+                        {
+                            "type": "message",
+                            "content": [{"type": "output_text", "text": "ok"}],
+                        }
+                    ],
+                    "usage": {"input_tokens": None, "output_tokens": 5},
+                }
+            ),
+            {"input_tokens": 0, "output_tokens": 5},
+        ),
+        (
+            FakeAnthropic(
+                {
+                    "content": [{"type": "text", "text": "ok"}],
+                    "usage": {"input_tokens": None, "output_tokens": 7},
+                }
+            ),
+            {"input_tokens": 0, "output_tokens": 7},
+        ),
+        (
+            FakeCompatible(
+                {
+                    "choices": [{"message": {"content": "ok"}}],
+                    "usage": {"prompt_tokens": None, "completion_tokens": 9},
+                }
+            ),
+            {"input_tokens": 0, "output_tokens": 9},
+        ),
+    ]
+    for client, expected_usage in null_cases:
+        response = asyncio.run(client.complete(MESSAGES[:2], [], timeout=1))
+        assert response.content == "ok"
+        assert response.usage == expected_usage
+
+    bad_cases = [
+        (
+            FakeOpenAI(
+                {
+                    "output": [
+                        {
+                            "type": "message",
+                            "content": [{"type": "output_text", "text": "ok"}],
+                        }
+                    ],
+                    "usage": {"input_tokens": "abc", "output_tokens": 5},
+                }
+            ),
+            "input_tokens",
+        ),
+        (
+            FakeAnthropic(
+                {
+                    "content": [{"type": "text", "text": "ok"}],
+                    "usage": {"input_tokens": 4, "output_tokens": "abc"},
+                }
+            ),
+            "output_tokens",
+        ),
+        (
+            FakeCompatible(
+                {
+                    "choices": [{"message": {"content": "ok"}}],
+                    "usage": {"prompt_tokens": "abc", "completion_tokens": 5},
+                }
+            ),
+            "prompt_tokens",
+        ),
+    ]
+    for client, field_name in bad_cases:
+        with pytest.raises(ProviderResponseError) as exc_info:
+            asyncio.run(client.complete(MESSAGES[:2], [], timeout=1))
+        assert field_name in str(exc_info.value)
+
+
+def test_chat_history_window_drops_leading_assistant_messages() -> None:
+    captured_messages: list[dict[str, Any]] = []
+
+    class CapturingProvider(ProviderClient):
+        def __init__(self) -> None:
+            super().__init__(None, "k", "https://api.example.test", "m")
+
+        async def complete(
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[ToolSpec],
+            *,
+            timeout: float,
+        ) -> ProviderResponse:
+            captured_messages.extend(messages)
+            return ProviderResponse(content="answer", usage={"output_tokens": 1})
+
+        async def validate(self) -> None:
+            """No-op validation."""
+
+    # 20 alternating messages starting with user; async_chat appends the 21st
+    # user message so the full thread has 21 alternating messages and [-20:]
+    # starts with an assistant turn that must be dropped.
+    thread_messages: list[dict[str, str]] = [
+        {
+            "role": "user" if index % 2 == 0 else "assistant",
+            "content": f"m{index}",
+        }
+        for index in range(20)
+    ]
+
+    class FakeStore:
+        data: dict[str, Any] = {"preferences": {}}
+
+        def monthly_usage(self) -> dict[str, int]:
+            return {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+
+        def add_message(self, thread_id: str, message: Any) -> None:
+            thread_messages.append(
+                {"role": message.role, "content": message.content}
+            )
+
+        def get_thread(self, thread_id: str) -> list[dict[str, str]]:
+            return list(thread_messages)
+
+        def add_receipt(self, receipt: Any) -> None:
+            return None
+
+        async def async_save(self) -> None:
+            return None
+
+    context = SimpleNamespace(
+        include_exact_location=False,
+        outbound_trace=[],
+        set_exclusions=lambda prefs: set(),
+        tool_specs=lambda: [],
+    )
+    advisor = Advisor(
+        None,  # type: ignore[arg-type]
+        CapturingProvider(),
+        FakeStore(),  # type: ignore[arg-type]
+        context,  # type: ignore[arg-type]
+        "openai",
+    )
+
+    async def noop_progress(event: dict[str, Any]) -> None:
+        return None
+
+    asyncio.run(advisor.async_chat("thread-1", "m20", noop_progress))
+
+    assert captured_messages[0]["role"] == "system"
+    non_system = captured_messages[1:]
+    assert non_system[0] == {"role": "user", "content": "m2"}
+    assert non_system[-1] == {"role": "user", "content": "m20"}
+    assert len(non_system) == 19
+
+    _, anthropic_msgs = AnthropicClient._serialize(
+        [{"role": "system", "content": "s"}]
+        + [
+            {
+                "role": "user" if index % 2 == 0 else "assistant",
+                "content": f"m{index}",
+            }
+            for index in range(21)
+        ][1:]
+    )
+    assert anthropic_msgs[0]["role"] == "user"
+    assert anthropic_msgs[0]["content"] == "m2"

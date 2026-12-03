@@ -11,6 +11,7 @@ from .base import (
     ProviderResponseError,
     ToolCall,
     ToolSpec,
+    parse_usage_int,
 )
 
 
@@ -141,8 +142,8 @@ class OpenAICompatibleClient(ProviderClient):
             content=str(message.get("content") or ""),
             tool_calls=calls,
             usage={
-                "input_tokens": int(usage.get("prompt_tokens", 0)),
-                "output_tokens": int(usage.get("completion_tokens", 0)),
+                "input_tokens": parse_usage_int(usage, "prompt_tokens"),
+                "output_tokens": parse_usage_int(usage, "completion_tokens"),
             },
             raw_assistant=raw_assistant,
         )
