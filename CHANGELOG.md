@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+- December audit fixes (`BUG_AUDIT_2026-12-03.md`):
+  - Privacy: ignored entity, area and label IDs are no longer sent to the
+    provider inside the scan preferences; tracker `address`, `lat`/`lon`,
+    `lng`, `coordinates` and `country_code` are redacted while exact location
+    is off; tokens in relative proxy URLs (`/api/…_proxy/…?token=`) are
+    redacted and `image` entities use the strict attribute allowlist.
+  - Approvals: a bookmarked ("saved") suggestion stays approvable after a
+    reload or restart (the legacy lock now runs once per store), saving,
+    dismissing or restoring no longer invalidates a reviewed approval, and a
+    recurrence of an already applied suggestion is dropped instead of
+    overwriting it or offering a duplicate.
+  - `automations.yaml` that is not a list of automations (for example a single
+    top-level mapping) is refused instead of being rewritten without the
+    user's automations.
+  - Panel: approve and delete can only be submitted once; progress events from
+    another tab or a scheduled scan no longer unlock a running write;
+    validating no longer clears a running scan or chat; an edited draft shows
+    "Not validated"; a suggestion refreshed under an open approval shows a
+    reload notice; a chat reply is shown after switching away and back.
+  - Providers: `null` token usage counts as zero instead of failing the call;
+    chat history sent to the provider always starts with a user turn.
+  - A draft containing a privacy placeholder (`[REDACTED]`, `[IGNORED]`) never
+    validates, so a redacted value echoed by the model cannot be written into
+    an automation. A suggestion dismissed in another tab cannot be approved.
+  - Change permissions are only granted by a real boolean.
+  - Release workflow: the write token is no longer stored in the checkout
+    while dependency code runs.
 - Fixed the 15 findings from the November bug audit: approvals bind the reviewed
   suggestion revision and current automation hash, native editor writes share
   Home Assistant's lock, queued approvals recheck permissions, and reloads or
