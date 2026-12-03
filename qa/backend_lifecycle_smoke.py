@@ -417,6 +417,35 @@ async def settings_saved_during_operation(hass: HomeAssistant) -> None:
     await hass.config_entries.async_remove(entry.entry_id)
 
 
+async def manual_reload_fails_with_pending_settings(hass: HomeAssistant) -> None:
+    """A manual reload that times out keeps replaced settings from running on.
+
+    Home Assistant allows no reload after FAILED_UNLOAD, so the runtime must
+    stay closed (not serve with the old key) and must not schedule a reload.
+    """
+    entry = await add_entry(hass)
+    runtime: HaosAIRuntime = hass.data[DOMAIN]
+    held = HeldOperation(runtime, save_after=False)
+    await asyncio.wait_for(held.started.wait(), 5)
+    with patch.object(haos_ai, "UNLOAD_WAIT_SECONDS", 0.05):
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_API_KEY: "rotated-key"}
+        )
+        await hass.async_block_till_done()
+        assert runtime.reload_pending and runtime.closing
+        assert await hass.config_entries.async_reload(entry.entry_id) is False
+    assert entry.state is ConfigEntryState.FAILED_UNLOAD, entry.state
+    assert runtime.closing and runtime.reload_pending
+    await held.end()
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.FAILED_UNLOAD, entry.state
+    assert hass.data[DOMAIN] is runtime
+    assert runtime.closing and not runtime.reload_pending
+    assert (await hass.config_entries.async_remove(entry.entry_id)) == {
+        "require_restart": True
+    }
+
+
 class RecordWarnings(logging.Handler):
     """Collect warnings and errors so hidden failures fail the smoke."""
 
@@ -442,10 +471,10 @@ async def config_entry_lifecycle() -> None:
         if record.levelno >= logging.ERROR
     ]
     # Home Assistant 2026.12+ logs a refused unload as an error (older versions
-    # only set FAILED_UNLOAD). The two removals during an operation refuse it
-    # on purpose; any other error fails the smoke.
+    # only set FAILED_UNLOAD). The two removals and the manual reload during an
+    # operation refuse it on purpose; any other error fails the smoke.
     refused = "Error unloading entry HAOS AI smoke for haos_ai"
-    assert errors.count(refused) in (0, 2), errors
+    assert errors.count(refused) in (0, 3), errors
     unexpected = [message for message in errors if message != refused]
     assert not unexpected, unexpected
     messages = [record.getMessage() for record in recorder.records]
@@ -453,7 +482,14 @@ async def config_entry_lifecycle() -> None:
         messages.count(
             "HAOS AI was removed while still loaded; stopping its running operation"
         )
-        == 2
+        == 3
+    ), messages
+    assert (
+        messages.count(
+            "HAOS AI settings saved during the finished operation apply after "
+            "a Home Assistant restart"
+        )
+        == 1
     ), messages
     assert not any("Assist agent" in message for message in messages), messages
 
@@ -470,6 +506,7 @@ async def _config_entry_lifecycle() -> None:
             await remove_cancels_running_chat(hass, storage)
             await remove_and_add_again(hass, storage)
             await settings_saved_during_operation(hass)
+            await manual_reload_fails_with_pending_settings(hass)
         await hass.async_stop(force=True)
 
 

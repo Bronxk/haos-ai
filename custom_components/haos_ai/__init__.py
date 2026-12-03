@@ -13,7 +13,7 @@ from typing import Any
 from homeassistant.components import panel_custom, persistent_notification
 from homeassistant.components.frontend import DATA_PANELS, async_remove_panel
 from homeassistant.components.http import StaticPathConfig
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
@@ -340,11 +340,20 @@ def _async_operation_released(hass: HomeAssistant, runtime: HaosAIRuntime) -> No
         return
     runtime.reload_pending = False
     entry_id = runtime.entry.entry_id
-    if (
-        runtime.removed
-        or hass.data.get(DOMAIN) is not runtime
-        or hass.config_entries.async_get_entry(entry_id) is None
-    ):
+    entry = hass.config_entries.async_get_entry(entry_id)
+    if runtime.removed or hass.data.get(DOMAIN) is not runtime or entry is None:
+        return
+    if entry.state is ConfigEntryState.FAILED_UNLOAD:
+        # A manual reload timed out meanwhile; Home Assistant allows no
+        # further reload. The runtime stays closed instead of running on with
+        # the replaced settings.
+        _LOGGER.warning(
+            "HAOS AI settings saved during the finished operation apply after "
+            "a Home Assistant restart"
+        )
+        return
+    if entry.state is not ConfigEntryState.LOADED:
+        # An unload or reload is already under way and applies the settings.
         return
     _LOGGER.info("Applying HAOS AI settings saved during the finished operation")
     hass.config_entries.async_schedule_reload(entry_id)
@@ -415,4 +424,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if acquired:
             runtime.operation_lock.release()
         if hass.data.get(DOMAIN) is runtime:
-            runtime.closing = False
+            # A deferred settings reload keeps the runtime closed until it
+            # runs, so no new operation can slip in and make it fail too.
+            runtime.closing = runtime.removed or runtime.reload_pending
