@@ -199,7 +199,9 @@ def normalize_preferences(
         "avoid_new_hardware": bool(incoming.get("avoid_new_hardware", True)),
         "monthly_token_budget": budget,
         "change_permissions": {
-            key: bool(raw_permissions.get(key, default))
+            # Only a real boolean grants a change capability: bool("false") is
+            # True, and these gate destructive registry removals.
+            key: raw_permissions.get(key, default) is True
             for key, default in DEFAULT_CHANGE_PERMISSIONS.items()
         },
         "dismissal_feedback": list(

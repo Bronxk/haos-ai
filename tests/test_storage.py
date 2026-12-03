@@ -158,6 +158,21 @@ def test_change_permissions_are_off_by_default_and_bounded() -> None:
     }
 
 
+def test_change_permissions_need_a_real_boolean() -> None:
+    truthy_strings = normalize_preferences(
+        {
+            "change_permissions": {
+                "create_automations": "true",
+                "update_automations": 1,
+                "remove_entities": "false",
+                "remove_devices": "false",
+            }
+        }
+    )
+
+    assert not any(truthy_strings["change_permissions"].values())
+
+
 def test_clear_suggestions_can_target_one_view() -> None:
     store = AdvisorStore.__new__(AdvisorStore)
     store.data = default_data()
