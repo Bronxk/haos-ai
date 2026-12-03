@@ -5041,7 +5041,7 @@ var $ = class extends Ne {
 				operation: e.kind,
 				...t ? { config: r } : {}
 			});
-			n() && (this.dialog = null, this.pendingChange = void 0, this.diffLines = void 0), this.selectedId === e.suggestionId && this.draftYaml === e.draftYaml && (this.draftDirty = !1), this.settingsNotice = "Approved change applied by Home Assistant.", await this.loadOverview(), this.tab === "activity" && await this.loadActivity(), i.reload_failed && (this.settingsNotice = "", this.error = "Automation saved, but Home Assistant reload failed. The saved automation may not be active. Reload automations manually in Home Assistant, or restart Home Assistant. Do not approve this change again.");
+			n() && (this.dialog = null, this.pendingChange = void 0, this.diffLines = void 0), this.selectedId === e.suggestionId && this.draftYaml === e.draftYaml && (this.draftDirty = !1), this.settingsNotice = "Approved change applied by Home Assistant.", await this.loadOverview(), this.tab === "activity" && await this.loadActivity(), i.reload_failed ? (this.settingsNotice = "", this.error = "Automation saved, but Home Assistant reload failed. The saved automation may not be active. Reload automations manually in Home Assistant, or restart Home Assistant. Do not approve this change again.") : i.warning && (this.settingsNotice = "", this.error = i.warning);
 		} catch (e) {
 			this.error = this.describeError(e), n() && (this.dialog = null);
 		} finally {

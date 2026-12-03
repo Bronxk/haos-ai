@@ -999,6 +999,34 @@ describe("haos-ai-panel", () => {
     expect(panel.settingsNotice).toBe("");
   });
 
+  it("shows the history warning after a removal that succeeded but was not recorded", async () => {
+    const warning = "Removed, but HAOS AI could not record it in its history: OSError: disk full";
+    const removal = makeSuggestion({
+      kind: "hygiene",
+      automation: null,
+      operation: { type: "remove_entity", target_id: "sensor.old", label: "Old sensor" },
+    });
+    const { panel, send } = await setupRacePanel(
+      (message) => message.type === "haos_ai/change/apply"
+        ? Promise.resolve({ applied: true, operation: "remove_entity", applied_change: {}, warning })
+        : Promise.resolve({}),
+      [removal],
+    );
+    panel.changePermissions = { ...panel.changePermissions, remove_entities: true };
+    await settle(panel);
+    panel.openChangeApproval(panel.selected);
+    expect(panel.dialog).toBe("approve-change");
+    await panel.approveChange();
+    await panel.updateComplete;
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      type: "haos_ai/change/apply",
+      operation: "remove_entity",
+    }));
+    expect(panel.error).toBe(warning);
+    expect(panel.settingsNotice).toBe("");
+    expect(panel.shadowRoot.querySelector(".alert").textContent).toContain("could not record it");
+  });
+
   it("discards pending receipt refresh when the Activity back button is used", async () => {
     const late = deferred<any>();
     let requests = 0;

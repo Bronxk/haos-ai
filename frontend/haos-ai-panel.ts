@@ -1359,7 +1359,7 @@ export class HaosAiPanel extends LitElement {
       }
       // Every kind goes through the same backend gate, which re-checks the
       // permission, re-validates, and confirms the target is still current.
-      const result = await this.call<{ reload_failed?: boolean }>("haos_ai/change/apply", {
+      const result = await this.call<{ reload_failed?: boolean; warning?: string }>("haos_ai/change/apply", {
         suggestion_id: change.suggestionId,
         expected_revision: change.expectedRevision,
         ...(change.configHash ? { expected_config_hash: change.configHash } : {}),
@@ -1381,6 +1381,10 @@ export class HaosAiPanel extends LitElement {
       if (result.reload_failed) {
         this.settingsNotice = "";
         this.error = "Automation saved, but Home Assistant reload failed. The saved automation may not be active. Reload automations manually in Home Assistant, or restart Home Assistant. Do not approve this change again.";
+      } else if (result.warning) {
+        // The change itself succeeded; only HAOS AI's own record of it failed.
+        this.settingsNotice = "";
+        this.error = result.warning;
       }
     } catch (error) {
       this.error = this.describeError(error);
