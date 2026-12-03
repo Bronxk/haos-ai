@@ -13,7 +13,7 @@ from homeassistant.const import MATCH_ALL
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .advisor import BudgetExceededError
+from .advisor import AdvisorStoppedError, BudgetExceededError
 from .const import DOMAIN
 from .providers.base import ProviderError
 from .runtime import HaosAIRuntime
@@ -151,6 +151,12 @@ class HaosAIConversationEntity(
                     user_input.text,
                     progress,
                 )
+        except AdvisorStoppedError:
+            return self._result(
+                user_input,
+                chat_log,
+                "HAOS AI was removed, so this request was stopped.",
+            )
         except BudgetExceededError as err:
             return self._result(user_input, chat_log, str(err))
         except ProviderError as err:

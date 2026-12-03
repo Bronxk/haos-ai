@@ -10,6 +10,7 @@ from homeassistant.const import MATCH_ALL
 
 sys.path.insert(0, "/workspace")
 
+from custom_components.haos_ai.advisor import AdvisorStoppedError  # noqa: E402
 from custom_components.haos_ai.const import DOMAIN  # noqa: E402
 from custom_components.haos_ai.conversation import (  # noqa: E402
     NOT_AUTHORIZED,
@@ -75,13 +76,16 @@ def _run(user_id, advisor, *, closing=False, replace_during_auth=False):
     """Drive one message and return the text the agent speaks back."""
     log = FakeChatLog()
     entity.hass = SimpleNamespace(
-        data={DOMAIN: SimpleNamespace(
-            advisor=advisor, operation_lock=asyncio.Lock(), closing=closing
-        )},
+        data={
+            DOMAIN: SimpleNamespace(
+                advisor=advisor, operation_lock=asyncio.Lock(), closing=closing
+            )
+        },
         auth=FakeAuth(),
         bus=SimpleNamespace(async_fire=lambda *args, **kwargs: None),
     )
     if replace_during_auth:
+
         class ReplacingAuth(FakeAuth):
             async def async_get_user(self, user_id):
                 entity.hass.data[DOMAIN] = SimpleNamespace(
@@ -121,11 +125,20 @@ assert admin_thread.startswith("assist:admin-user:"), admin_thread
 assert admin_thread != "shared-conversation"
 assert len(admin_thread) <= 80
 
+
+class StoppedAdvisor:
+    """An advisor whose request was cancelled because HAOS AI was removed."""
+
+    async def async_chat(self, thread_id, text, progress):
+        raise AdvisorStoppedError("HAOS AI was removed while this request was running")
+
+
+# Removing HAOS AI mid-request answers in words instead of an unhandled error.
+assert "removed" in _run("admin-user", StoppedAdvisor())
+
 # The same conversation id under a different account resolves to a different
 # thread, so Assist history cannot leak between users.
-other_thread = HaosAIConversationEntity._thread_id(
-    _input("other-admin"), FakeChatLog()
-)
+other_thread = HaosAIConversationEntity._thread_id(_input("other-admin"), FakeChatLog())
 assert other_thread != admin_thread
 assert other_thread.startswith("assist:other-admin:")
 
