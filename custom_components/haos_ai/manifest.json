@@ -1,7 +1,7 @@
 {
   "domain": "haos_ai",
   "name": "HAOS AI",
-  "after_dependencies": ["automation", "blueprint", "hassio", "recorder"],
+  "after_dependencies": ["automation", "blueprint", "hassio", "recorder", "script"],
   "codeowners": ["@Bronxk"],
   "config_flow": true,
   "dependencies": ["config", "conversation", "frontend", "http", "panel_custom", "persistent_notification", "websocket_api"],

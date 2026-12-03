@@ -49,7 +49,7 @@ from .const import (
     PROVIDERS,
     SCHEDULES,
 )
-from .context import automations_using_device, device_config_entry_ids
+from .context import device_config_entry_ids, device_references
 from .models import AppliedChange, RecommendationStatus, utcnow_iso
 from .providers import create_provider
 from .providers.base import ProviderAuthError, ProviderError, normalize_base_url
@@ -578,12 +578,12 @@ async def _async_apply_change(
             config_entry_ids = set(device_config_entry_ids(device))
             if config_entry_id not in config_entry_ids:
                 raise HomeAssistantError("Device ownership changed; run a new scan")
-            if users := automations_using_device(hass, target_id):
+            if users := device_references(hass, target_id):
                 # Device triggers, conditions and actions bind to the device
                 # id, so removing it would break them permanently.
                 raise HomeAssistantError(
-                    f"{len(users)} automation(s) still use this device; "
-                    "remove or edit them first"
+                    f"{len(users)} automation(s) or script(s) still use this "
+                    "device; remove or edit them first"
                 )
             integration = await loader.async_get_integration(
                 hass, config_entry.domain

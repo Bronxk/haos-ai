@@ -11,6 +11,8 @@ from homeassistant.components.automation import (
     DATA_COMPONENT as AUTOMATION_COMPONENT,
 )
 from homeassistant.components.automation import automations_with_device
+from homeassistant.components.script import DOMAIN as SCRIPT_DOMAIN
+from homeassistant.components.script import scripts_with_device
 from homeassistant.const import __version__ as HA_VERSION
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import (
@@ -135,22 +137,28 @@ def _config_mentions_device(value: Any, device_id: str) -> bool:
     return False
 
 
-def automations_using_device(hass: HomeAssistant, device_id: str) -> list[str]:
-    """Return every automation that references a device, ignored ones included.
+def device_references(hass: HomeAssistant, device_id: str) -> list[str]:
+    """Return every automation and script that references a device.
 
-    Home Assistant's ``automations_with_device`` only sees automations that
-    loaded: one whose device trigger failed validation (typical while the
-    device's integration is down) reports no references at all, yet removing
-    the device would break it for good. Its raw config is scanned as well.
-    Privacy exclusions deliberately do not apply: this guards a removal.
+    Home Assistant's ``automations_with_device``/``scripts_with_device`` only
+    see configs that loaded: one whose device trigger or action failed
+    validation (typical while the device's integration is down) reports no
+    references at all, yet removing the device would break it for good. Their
+    raw configs are scanned as well. Privacy exclusions deliberately do not
+    apply: this guards a removal.
     """
     found = set(automations_with_device(hass, device_id))
-    component = hass.data.get(AUTOMATION_COMPONENT)
-    if component is not None:
-        for automation in component.entities:
-            raw = getattr(automation, "raw_config", None)
+    found.update(scripts_with_device(hass, device_id))
+    for component in (
+        hass.data.get(AUTOMATION_COMPONENT),
+        hass.data.get(SCRIPT_DOMAIN),
+    ):
+        if component is None:
+            continue
+        for entity in component.entities:
+            raw = getattr(entity, "raw_config", None)
             if raw and _config_mentions_device(raw, device_id):
-                found.add(automation.entity_id)
+                found.add(entity.entity_id)
     return sorted(found)
 
 
@@ -978,8 +986,9 @@ class ContextEngine:
                 or any(entity_id in states for entity_id in entity_ids)
                 or any(entity_id in disabled_entity_ids for entity_id in entity_ids)
                 # Device triggers, conditions and actions bind to the device
-                # id; removing it would break those automations permanently.
-                or automations_using_device(self.hass, device.id)
+                # id; removing it would break those automations and scripts
+                # permanently.
+                or device_references(self.hass, device.id)
             ):
                 continue
             config_entry_ids = device_config_entry_ids(device)

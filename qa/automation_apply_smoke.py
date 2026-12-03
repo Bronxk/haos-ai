@@ -347,14 +347,16 @@ async def device_removal_respects_automations(
     its ``async_remove_config_entry_device`` hook.
     """
     from homeassistant.components.automation import automations_with_device
+    from homeassistant.components.script import scripts_with_device
     from homeassistant.config_entries import ConfigEntry
     from homeassistant.helpers import device_registry as dr
     from homeassistant.helpers import entity_registry as er
+    from homeassistant.setup import async_setup_component
 
     from custom_components.haos_ai.advisor import Advisor
     from custom_components.haos_ai.context import (
         ContextEngine,
-        automations_using_device,
+        device_references,
     )
 
     entry = ConfigEntry(
@@ -392,7 +394,42 @@ async def device_removal_respects_automations(
 
     loaded_id = stale_device("loaded-user")
     broken_id = stale_device("broken-user")
+    script_id = stale_device("script-user")
+    broken_script_id = stale_device("broken-script-user")
     free_id = stale_device("free")
+
+    # Scripts bind to device ids the same way; the device action fails
+    # validation (its integration is not loaded), so that script is
+    # unavailable and reports no referenced devices.
+    scripts_path = os.path.join(config_dir, "scripts.yaml")
+    with open(scripts_path, "w", encoding="utf-8") as handle:
+        handle.write(
+            yaml_dump(
+                {
+                    "uses_device_target": {
+                        "sequence": [
+                            {
+                                "action": "light.turn_on",
+                                "target": {"device_id": script_id},
+                            }
+                        ]
+                    },
+                    "uses_device_action": {
+                        "sequence": [
+                            {
+                                "device_id": broken_script_id,
+                                "domain": OWNER_DOMAIN,
+                                "type": "turn_on",
+                            }
+                        ]
+                    },
+                }
+            )
+        )
+    if "script" not in hass.config.components:
+        assert await async_setup_component(hass, "script", {})
+    await hass.services.async_call("script", "reload", blocking=True)
+    await hass.async_block_till_done()
 
     path = os.path.join(config_dir, "automations.yaml")
     with open(path, "rb") as handle:
@@ -432,13 +469,19 @@ async def device_removal_respects_automations(
     try:
         assert automations_with_device(hass, loaded_id), "fixture not loaded"
         assert automations_with_device(hass, broken_id) == []
-        assert automations_using_device(hass, loaded_id) == [
+        assert device_references(hass, loaded_id) == [
             "automation.uses_a_device_as_action_target"
         ]
-        assert automations_using_device(hass, broken_id) == [
+        assert device_references(hass, broken_id) == [
             "automation.uses_a_device_trigger"
         ]
-        assert automations_using_device(hass, free_id) == []
+        assert scripts_with_device(hass, script_id), "script fixture not loaded"
+        assert scripts_with_device(hass, broken_script_id) == []
+        assert device_references(hass, script_id) == ["script.uses_device_target"]
+        assert device_references(hass, broken_script_id) == [
+            "script.uses_device_action"
+        ]
+        assert device_references(hass, free_id) == []
 
         # The scan only offers the unreferenced device.
         engine = ContextEngine(hass)
@@ -516,7 +559,7 @@ async def device_removal_respects_automations(
         entities.async_remove(orphan.entity_id)
 
         connection = FakeConnection()
-        for device_id in (loaded_id, broken_id):
+        for device_id in (loaded_id, broken_id, script_id, broken_script_id):
             install(
                 hass,
                 removal(
@@ -535,7 +578,8 @@ async def device_removal_respects_automations(
             assert connection.error is not None, connection.result
             assert connection.error[1:] == (
                 "operation_failed",
-                "1 automation(s) still use this device; remove or edit them first",
+                "1 automation(s) or script(s) still use this device; "
+                "remove or edit them first",
             ), connection.error
             assert devices.async_get(device_id) is not None
 
@@ -576,6 +620,9 @@ async def device_removal_respects_automations(
         assert devices.async_get(free_id) is None
         assert store.data["applied_changes"][0]["target_id"] == free_id
     finally:
+        with open(scripts_path, "w", encoding="utf-8") as handle:
+            handle.write("{}\n")
+        await hass.services.async_call("script", "reload", blocking=True)
         with open(path, "wb") as handle:
             handle.write(original_file)
         await hass.services.async_call("automation", "reload", blocking=True)
@@ -590,11 +637,17 @@ async def run(config_dir: str) -> None:
     with open(
         os.path.join(config_dir, "configuration.yaml"), "w", encoding="utf-8"
     ) as handle:
-        handle.write("automation: !include automations.yaml\n")
+        handle.write(
+            "automation: !include automations.yaml\nscript: !include scripts.yaml\n"
+        )
     with open(
         os.path.join(config_dir, "automations.yaml"), "w", encoding="utf-8"
     ) as handle:
         handle.write("[]\n")
+    with open(
+        os.path.join(config_dir, "scripts.yaml"), "w", encoding="utf-8"
+    ) as handle:
+        handle.write("{}\n")
 
     hass = HomeAssistant(config_dir)
     loader.async_setup(hass)
