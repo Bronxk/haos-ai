@@ -408,6 +408,15 @@ async def ws_change_apply(
                 msg["id"], "already_applied", "This suggestion was already applied"
             )
             return
+        # Status is not part of the revision (saving must not invalidate a
+        # review), so a dismissal from another tab is checked explicitly.
+        if suggestion.get("status") == "dismissed":
+            connection.send_error(
+                msg["id"],
+                "stale_suggestion",
+                "This suggestion was dismissed; restore it before approving",
+            )
+            return
         if not msg.get("expected_revision") or msg[
             "expected_revision"
         ] != suggestion_revision(suggestion):

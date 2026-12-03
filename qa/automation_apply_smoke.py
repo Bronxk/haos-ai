@@ -509,6 +509,41 @@ async def run(config_dir: str) -> None:
     await invoke(hass, connection, "stale", config=VALID, expected_revision="")
     assert connection.error[1] == "stale_suggestion", connection.error
 
+    # Status is outside the revision, so a dismissal from another tab is
+    # refused explicitly, even with the otherwise current revision.
+    dismissed = suggestion("dismissed-elsewhere", target_id=automation_id)
+    install(hass, dismissed)
+    reviewed = suggestion_revision(dismissed)
+    dismissed["status"] = "dismissed"
+    assert suggestion_revision(dismissed) == reviewed
+    await invoke(
+        hass,
+        connection,
+        "dismissed-elsewhere",
+        config=VALID,
+        expected_revision=reviewed,
+    )
+    assert connection.error[1] == "stale_suggestion", connection.error
+    assert "dismissed" in connection.error[2], connection.error
+
+    # A model-echoed privacy placeholder must never be written back.
+    placeholder = suggestion("placeholder", target_id=automation_id)
+    install(hass, placeholder)
+    echoed = {
+        **VALID,
+        "actions": [
+            {
+                "action": "rest_command.notify",
+                "data": {"url": "/api/webhook/x?token=[REDACTED]"},
+            }
+        ],
+    }
+    automations_before = await async_read_automations(hass)
+    await invoke(hass, connection, "placeholder", config=echoed)
+    assert connection.error[1] == "operation_failed", connection.error
+    assert "privacy placeholder" in connection.error[2], connection.error
+    assert await async_read_automations(hass) == automations_before
+
     # Recurrence while waiting for a scan's lock invalidates the queued approval.
     changed = suggestion("queued-stale", target_id=automation_id)
     install(hass, changed)

@@ -435,22 +435,36 @@ def test_recurrence_does_not_merge_into_an_applied_suggestion() -> None:
         applied.update(status="saved", **marker)
         snapshot = dict(applied)
 
+        # Neither refreshed (unapprovable draft) nor re-added (a second
+        # approval would create a duplicate automation): dropped.
         recurring = _recommendation("Hall light", kind=RecommendationKind.AUTOMATION)
         recurring.automation = AutomationProposal(config={"alias": "v2"})
-        assert store.add_suggestions([recurring]) == [recurring]
+        assert store.add_suggestions([recurring]) == []
         assert store.get_suggestion(first.id) == snapshot
-        assert store.get_suggestion(recurring.id)["automation"]["config"] == {
-            "alias": "v2"
-        }
+        assert store.get_suggestion(recurring.id) is None
+        assert len(store.data["suggestions"]) == 1
 
-        # A later recurrence refreshes the open draft, not the applied one.
-        again = _recommendation("Hall light", kind=RecommendationKind.AUTOMATION)
-        again.automation = AutomationProposal(config={"alias": "v3"})
-        assert store.add_suggestions([again]) == []
-        assert store.get_suggestion(first.id) == snapshot
-        refreshed = store.get_suggestion(recurring.id)
-        assert refreshed["automation"]["config"] == {"alias": "v3"}
-        assert refreshed["occurrences"] == 2
+
+def test_recurrence_still_refreshes_an_open_twin_of_an_applied_suggestion() -> None:
+    from custom_components.haos_ai.models import AutomationProposal
+
+    store = AdvisorStore.__new__(AdvisorStore)
+    store.data = default_data()
+    open_one = _recommendation("Hall light", kind=RecommendationKind.AUTOMATION)
+    open_one.automation = AutomationProposal(config={"alias": "open"})
+    applied_one = _recommendation("Hall light", kind=RecommendationKind.AUTOMATION)
+    applied_one.automation = AutomationProposal(config={"alias": "applied"})
+    store.data["suggestions"] = [applied_one.to_dict(), open_one.to_dict()]
+    store.get_suggestion(applied_one.id).update(applied_change_id="chg-1")
+    snapshot = dict(store.get_suggestion(applied_one.id))
+
+    again = _recommendation("Hall light", kind=RecommendationKind.AUTOMATION)
+    again.automation = AutomationProposal(config={"alias": "v3"})
+    assert store.add_suggestions([again]) == []
+    assert store.get_suggestion(applied_one.id) == snapshot
+    refreshed = store.get_suggestion(open_one.id)
+    assert refreshed["automation"]["config"] == {"alias": "v3"}
+    assert refreshed["occurrences"] == 2
 
 
 def test_recurrence_does_not_merge_into_a_ledger_applied_suggestion() -> None:
@@ -460,8 +474,9 @@ def test_recurrence_does_not_merge_into_a_ledger_applied_suggestion() -> None:
     store.add_suggestions([first])
     store.data["applied_changes"] = [{"id": "chg-1", "suggestion_id": first.id}]
     recurring = _recommendation("Clean up", kind=RecommendationKind.HYGIENE)
-    assert store.add_suggestions([recurring]) == [recurring]
+    assert store.add_suggestions([recurring]) == []
     assert store.get_suggestion(first.id)["occurrences"] == 1
+    assert store.get_suggestion(recurring.id) is None
 
 
 def test_first_load_persists_the_backfill_flag_immediately() -> None:

@@ -419,12 +419,19 @@ class AdvisorStore:
             if isinstance(entry, dict) and entry.get("suggestion_id")
         }
         # An applied suggestion is a closed record: refreshing it would swap in
-        # a draft that can never be approved and keep it from being pruned. A
-        # recurrence of it becomes a new suggestion instead.
+        # a draft that can never be approved and keep it from being pruned.
+        # Re-adding it as new would invite a second, duplicate write (a create
+        # gets a fresh automation id). A recurrence of it is dropped until the
+        # applied record ages out.
         fingerprints = {
             _suggestion_fingerprint(item): item
             for item in self.data["suggestions"]
             if isinstance(item, dict) and not _is_applied(item, ledger_ids)
+        }
+        applied_fingerprints = {
+            _suggestion_fingerprint(item)
+            for item in self.data["suggestions"]
+            if isinstance(item, dict) and _is_applied(item, ledger_ids)
         }
         added: list[Recommendation] = []
         for item in suggestions:
@@ -451,6 +458,8 @@ class AdvisorStore:
                         "last_seen_at": serialized["created_at"],
                     }
                 )
+                continue
+            if fingerprint in applied_fingerprints:
                 continue
             self.data["suggestions"].append(serialized)
             existing.add(item.id)
