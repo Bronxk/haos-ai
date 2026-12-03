@@ -34,14 +34,29 @@ def _config_path(hass: HomeAssistant) -> str:
     return hass.config.path(AUTOMATION_CONFIG_FILE)
 
 
+UNSUPPORTED_SHAPE_ERROR = (
+    "automations.yaml is not a list of automations; HAOS AI will not rewrite it. "
+    "Convert it to a list first."
+)
+
+
 def _read(path: str) -> list[dict[str, Any]]:
-    """Read the automation list, tolerating a missing or empty file."""
+    """Read the automation list, tolerating only a missing or empty file.
+
+    Home Assistant also accepts other shapes (a single top-level mapping is one
+    automation). Rewriting such a file as a list would drop or reshape the
+    user's automations, so every shape but a list of mappings fails closed.
+    """
     if not os.path.isfile(path):
         return []
     loaded = load_yaml(path)
-    if not isinstance(loaded, list):
+    if loaded is None:
         return []
-    return [item for item in loaded if isinstance(item, dict)]
+    if not isinstance(loaded, list) or not all(
+        isinstance(item, dict) for item in loaded
+    ):
+        raise HomeAssistantError(UNSUPPORTED_SHAPE_ERROR)
+    return loaded
 
 
 def _write(path: str, data: list[dict[str, Any]]) -> None:
