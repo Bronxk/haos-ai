@@ -94,7 +94,8 @@ async def main() -> None:
         tool for tool in engine.tool_specs() if tool.name == "get_automations"
     )
     assert automation_tool.parameters["properties"]["query"]["type"] == [
-        "string", "null"
+        "string",
+        "null",
     ]
     assert automation_tool.parameters["required"] == ["query"]
     preview = await engine.async_baseline_preview()
@@ -142,8 +143,13 @@ async def main() -> None:
     ios_detail = await engine.async_execute_tool(
         "get_entity_detail", {"entity_id": "sensor.ios_place"}, {}
     )
-    for key in ("Name", "Sub Thoroughfare", "Postal Code", "ISO Country Code",
-                "Areas Of Interest"):
+    for key in (
+        "Name",
+        "Sub Thoroughfare",
+        "Postal Code",
+        "ISO Country Code",
+        "Areas Of Interest",
+    ):
         assert ios_detail["data"]["attributes"][key] == "[REDACTED]", key
     assert "Example Street" not in str(ios_detail["data"])
     probe = await engine.async_execute_tool(
@@ -197,7 +203,8 @@ async def main() -> None:
 
     private_id = "light.excluded_canary"
     raw_automation = {
-        "entity_id": "automation.canary", "name": "Public automation",
+        "entity_id": "automation.canary",
+        "name": "Public automation",
         "is_on": True,
         "raw_config": {
             "alias": "Public automation",
@@ -206,7 +213,8 @@ async def main() -> None:
             "public_template": "{{ states.light.excluded_canary_extra.state }}",
         },
         "referenced_entities": {private_id, "light.public"},
-        "referenced_devices": set(), "referenced_areas": set(),
+        "referenced_devices": set(),
+        "referenced_areas": set(),
     }
     hass.data[DATA_COMPONENT] = SimpleNamespace(
         entities=[SimpleNamespace(**raw_automation)]
@@ -242,8 +250,7 @@ async def main() -> None:
         {
             "friendly_name": "Living",
             "entity_picture": (
-                "/api/media_player_proxy/media_player.living"
-                "?token=deadbeef&cache=1"
+                "/api/media_player_proxy/media_player.living?token=deadbeef&cache=1"
             ),
         },
     )
@@ -262,9 +269,7 @@ async def main() -> None:
         "ignored_labels": ["private_label"],
         "ignored_categories": ["hygiene"],
         "goals": ["energy"],
-        "dismissal_feedback": [
-            "Skip person.anna in schlafzimmer_anna (private_label)"
-        ],
+        "dismissal_feedback": ["Skip person.anna in schlafzimmer_anna (private_label)"],
     }
     fake_store = SimpleNamespace(
         data={"preferences": prefs},
@@ -295,6 +300,51 @@ async def main() -> None:
     assert "entity_picture" not in image_detail["data"]["attributes"]
     assert "access_token" not in image_detail["data"]["attributes"]
     assert image_detail["data"]["attributes"] == {"friendly_name": "Doorbell"}
+
+    # An ignored label on a device withholds that device's entities even when
+    # the entity itself has no label. This needs a real device enumeration,
+    # which returned nothing on Home Assistant 2026.9+ before.
+    from types import MappingProxyType
+
+    from homeassistant.config_entries import ConfigEntry
+
+    owner = ConfigEntry(
+        data={},
+        discovery_keys=MappingProxyType({}),
+        domain="fake_owner",
+        minor_version=1,
+        options={},
+        source="user",
+        subentries_data=None,
+        title="Fake owner",
+        unique_id=None,
+        version=1,
+    )
+    hass.config_entries._entries[owner.entry_id] = owner
+    # The smoke's config dir persists locally between runs; reuse the label.
+    labels = lr.async_get(hass)
+    private_label = labels.async_get_label_by_name(
+        "Private device"
+    ) or labels.async_create("Private device")
+    devices = dr.async_get(hass)
+    private_device = devices.async_get_or_create(
+        config_entry_id=owner.entry_id,
+        identifiers={("fake_owner", "private-device")},
+        name="Private device",
+    )
+    devices.async_update_device(private_device.id, labels={private_label.label_id})
+    er.async_get(hass).async_get_or_create(
+        "sensor",
+        "fake_owner",
+        "private-sensor",
+        config_entry=owner,
+        device_id=private_device.id,
+        suggested_object_id="private_device_sensor",
+    )
+    hass.states.async_set("sensor.private_device_sensor", "42", {})
+    excluded = engine.set_exclusions({"ignored_labels": [private_label.label_id]})
+    assert private_device.id in excluded, excluded
+    assert "sensor.private_device_sensor" in excluded, excluded
     await hass.async_stop(force=True)
     print("Context smoke test OK")
 

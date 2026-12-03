@@ -88,15 +88,13 @@ MAX_AUTOMATION_ROWS = 50
 def iter_device_entries(registry: dr.DeviceRegistry) -> list[Any]:
     """Return every device entry, across Home Assistant registry versions.
 
-    Home Assistant 2026.8 deprecated using ``registry.devices`` as a mapping
-    and 2026.9 added ``async_get_devices``; older releases still expose a plain
-    mapping whose iteration yields ids rather than entries. Iterating the
-    registry is the supported path on the new API, and imperative iteration is
-    only a warning for custom integrations today but is removed in 2027.9.
+    Home Assistant 2026.8 deprecated using ``registry.devices`` as a mapping;
+    older releases expose a plain mapping whose iteration yields ids rather
+    than entries. On the new API ``registry.devices`` is a view whose
+    iteration yields the entries, which is the supported path (its mapping
+    use goes away in 2027.9). ``async_get_devices`` is not an enumeration: it
+    filters by identifiers or connections and returns nothing without them.
     """
-    get_devices = getattr(registry, "async_get_devices", None)
-    if get_devices is not None:
-        return list(get_devices())
     devices = registry.devices
     if isinstance(devices, Mapping):
         return list(devices.values())
