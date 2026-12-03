@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+- Removing HAOS AI now cleans up: the scan schedule stops, a running scan or
+  chat is cancelled, the stored suggestions, chats and history
+  (`.storage/haos_ai`) are deleted, the Assist agent and the sidebar panel are
+  removed. Adding HAOS AI again starts fresh and brings the panel back.
+- Settings saved while a scan or chat is running are applied as soon as it
+  ends, instead of failing the reload and keeping the old provider and key.
+  If a manual reload times out meanwhile, HAOS AI stays paused until Home
+  Assistant restarts rather than running on with the replaced settings.
+- Reconfigure: switching the provider never checks the new key against the old
+  provider's endpoint or model; the form resets them to the new provider's
+  defaults first and accepts a deliberately kept proxy endpoint on the second
+  submit. The panel's provider switch resets endpoint and model the same way.
+- Monthly token budget: an empty, negative or invalid value is rejected
+  instead of silently saved as `0` (unlimited).
+- Privacy: on Home Assistant 2026.9+ devices were not enumerated, so entities
+  of a device with an ignored label were still sent to the provider. Devices
+  are read from the registry again; the scan context now includes them (with
+  the usual exclusions and redaction) on new Home Assistant versions too.
+- Deleting an entity or device: an approval is bound to the reviewed registry
+  entry (unique ID, platform, config entry), so a different entity that got
+  the same ID is refused; a device that automations or scripts still use is
+  neither proposed nor removed; a removal that succeeded but could not be
+  recorded shows a warning instead of an error.
+
 ## 1.0.5
 
 - December audit fixes (`BUG_AUDIT_2026-12-03.md`):
