@@ -44,6 +44,7 @@ from .const import (
     DOMAIN,
     GOAL_PRESETS,
     INTEGRATION_VERSION,
+    MAX_MONTHLY_TOKEN_BUDGET,
     PROVIDER_LABELS,
     PROVIDERS,
     SCHEDULES,
@@ -843,8 +844,24 @@ async def ws_preferences_update(
 ) -> None:
     """Update bounded local advisor preferences."""
     runtime = _runtime(hass)
+    incoming = msg["preferences"]
+    if "monthly_token_budget" in incoming:
+        raw_budget = incoming["monthly_token_budget"]
+        if (
+            isinstance(raw_budget, bool)
+            or not isinstance(raw_budget, int)
+            or raw_budget < 0
+            or raw_budget > MAX_MONTHLY_TOKEN_BUDGET
+        ):
+            connection.send_error(
+                msg["id"],
+                "invalid_budget",
+                "Enter a whole number of tokens between 0 and "
+                "100,000,000 (0 = no cap).",
+            )
+            return
     preferences = normalize_preferences(
-        msg["preferences"],
+        incoming,
         dismissal_feedback=runtime.store.data["preferences"].get(
             "dismissal_feedback", []
         ),

@@ -4519,6 +4519,7 @@ var di = [
 	"budget.description": "Cap what HAOS AI may spend with your provider each calendar month.",
 	"budget.field": "Token budget per month",
 	"budget.unlimited": "0 means no cap",
+	"budget.invalid": "Enter a whole number of tokens between 0 and 100,000,000 (0 = no cap).",
 	"budget.used": "Used this month",
 	"budget.remaining": "Remaining",
 	"budget.requests": "Provider requests",
@@ -4596,7 +4597,7 @@ function hi(e, t) {
 }
 var $ = class extends Ne {
 	constructor(...e) {
-		super(...e), this.tab = "inbox", this.filter = "new", this.loading = !0, this.busy = !1, this.dialogPending = !1, this.entityHighlight = -1, this.error = "", this.chat = [], this.chatText = "", this.threadId = "main", this.threads = [], this.selectedGoals = [], this.ignoredEntities = [], this.ignoredEntityQuery = "", this.ignoredEntityError = "", this.ignoredDomains = [], this.ignoredAreas = [], this.ignoredLabels = [], this.ignoredDomainQuery = "", this.ignoredAreaQuery = "", this.ignoredLabelQuery = "", this.monthlyTokenBudget = 0, this.advisorMode = "balanced", this.scanDepth = "standard", this.automationComplexity = "normal", this.fixExistingFirst = !0, this.avoidNewHardware = !0, this.changePermissions = {
+		super(...e), this.tab = "inbox", this.filter = "new", this.loading = !0, this.busy = !1, this.dialogPending = !1, this.entityHighlight = -1, this.error = "", this.chat = [], this.chatText = "", this.threadId = "main", this.threads = [], this.selectedGoals = [], this.ignoredEntities = [], this.ignoredEntityQuery = "", this.ignoredEntityError = "", this.ignoredDomains = [], this.ignoredAreas = [], this.ignoredLabels = [], this.ignoredDomainQuery = "", this.ignoredAreaQuery = "", this.ignoredLabelQuery = "", this.monthlyTokenBudget = 0, this.monthlyTokenBudgetInput = "0", this.advisorMode = "balanced", this.scanDepth = "standard", this.automationComplexity = "normal", this.fixExistingFirst = !0, this.avoidNewHardware = !0, this.changePermissions = {
 			create_automations: !1,
 			update_automations: !1,
 			remove_entities: !1,
@@ -4693,7 +4694,7 @@ var $ = class extends Ne {
 	}
 	hydrateSettings(e) {
 		let t = e.preferences;
-		this.selectedGoals = [...t.goals ?? []], this.ignoredEntities = [...t.ignored_entities ?? []], this.ignoredDomains = [...t.ignored_domains ?? []], this.ignoredAreas = [...t.ignored_areas ?? []], this.ignoredLabels = [...t.ignored_labels ?? []], this.monthlyTokenBudget = t.monthly_token_budget ?? 0, this.advisorMode = t.advisor_mode ?? "balanced", this.scanDepth = t.scan_depth ?? "standard", this.automationComplexity = t.automation_complexity ?? "normal", this.fixExistingFirst = t.fix_existing_first !== !1, this.avoidNewHardware = t.avoid_new_hardware !== !1, this.changePermissions = {
+		this.selectedGoals = [...t.goals ?? []], this.ignoredEntities = [...t.ignored_entities ?? []], this.ignoredDomains = [...t.ignored_domains ?? []], this.ignoredAreas = [...t.ignored_areas ?? []], this.ignoredLabels = [...t.ignored_labels ?? []], this.monthlyTokenBudget = t.monthly_token_budget ?? 0, this.monthlyTokenBudgetInput = String(this.monthlyTokenBudget), this.advisorMode = t.advisor_mode ?? "balanced", this.scanDepth = t.scan_depth ?? "standard", this.automationComplexity = t.automation_complexity ?? "normal", this.fixExistingFirst = t.fix_existing_first !== !1, this.avoidNewHardware = t.avoid_new_hardware !== !1, this.changePermissions = {
 			create_automations: t.change_permissions?.create_automations === !0,
 			update_automations: t.change_permissions?.update_automations === !0,
 			remove_entities: t.change_permissions?.remove_entities === !0,
@@ -4854,9 +4855,20 @@ var $ = class extends Ne {
 			t === this.receiptRequest && this.selectedReceiptId === e && (this.error = this.describeError(n));
 		}
 	}
+	parseMonthlyTokenBudget(e) {
+		let t = e.trim();
+		if (!/^\d+$/.test(t)) return null;
+		let n = Number(t);
+		return !Number.isSafeInteger(n) || n < 0 || n > 1e8 ? null : n;
+	}
+	get budgetError() {
+		return this.parseMonthlyTokenBudget(this.monthlyTokenBudgetInput) === null ? this.t("budget.invalid") : "";
+	}
 	async savePreferences() {
-		if (this.overview) {
-			this.busy = !0, this.settingsNotice = "";
+		if (!this.overview) return;
+		let e = this.parseMonthlyTokenBudget(this.monthlyTokenBudgetInput);
+		if (e !== null) {
+			this.monthlyTokenBudget = e, this.busy = !0, this.settingsNotice = "";
 			try {
 				await this.call("haos_ai/preferences/update", { preferences: {
 					...this.overview.preferences,
@@ -6177,7 +6189,7 @@ var $ = class extends Ne {
           ${this.renderBudgetSettings()}
           <div class="settings-action">
             <span>Used by future scans and conversations.</span>
-            <ha-button appearance="accent" ?disabled=${this.busy} @click=${this.savePreferences}>
+            <ha-button appearance="accent" ?disabled=${this.busy || !!this.budgetError} @click=${this.savePreferences}>
               <ha-icon icon="mdi:content-save-outline" slot="start"></ha-icon>
               Save advisor preferences
             </ha-button>
@@ -6471,7 +6483,7 @@ var $ = class extends Ne {
     `;
 	}
 	renderBudgetSettings() {
-		let e = this.budget;
+		let e = this.budget, t = this.budgetError;
 		return D`
       <div class="settings-subsection">
         <h4>${this.t("budget.title")}</h4>
@@ -6482,13 +6494,19 @@ var $ = class extends Ne {
             <input
               type="number"
               min="0"
+              max="100000000"
               step="1000"
-              .value=${String(this.monthlyTokenBudget)}
+              aria-invalid=${t ? "true" : "false"}
+              .value=${this.monthlyTokenBudgetInput}
               @input=${(e) => {
-			this.monthlyTokenBudget = Math.max(0, Number(e.target.value) || 0), this.settingsNotice = "";
+			let t = e.target.value;
+			this.monthlyTokenBudgetInput = t;
+			let n = this.parseMonthlyTokenBudget(t);
+			n !== null && (this.monthlyTokenBudget = n), this.settingsNotice = "";
 		}}
             />
             <small>${this.t("budget.unlimited")}</small>
+            ${t ? D`<p class="field-error" role="alert">${t}</p>` : O}
           </label>
           ${e ? D`<label class="readonly-field">
                 <span>${this.t("budget.used")}</span>
@@ -8837,6 +8855,6 @@ var $ = class extends Ne {
   `;
 	}
 };
-Q([Re({ attribute: !1 })], $.prototype, "hass", void 0), Q([Re({ attribute: !1 })], $.prototype, "panel", void 0), Q([j()], $.prototype, "overview", void 0), Q([j()], $.prototype, "tab", void 0), Q([j()], $.prototype, "filter", void 0), Q([j()], $.prototype, "selectedId", void 0), Q([j()], $.prototype, "loading", void 0), Q([j()], $.prototype, "busy", void 0), Q([j()], $.prototype, "dialogPending", void 0), Q([j()], $.prototype, "entityHighlight", void 0), Q([j()], $.prototype, "error", void 0), Q([j()], $.prototype, "preview", void 0), Q([j()], $.prototype, "progress", void 0), Q([j()], $.prototype, "chat", void 0), Q([j()], $.prototype, "chatText", void 0), Q([j()], $.prototype, "threadId", void 0), Q([j()], $.prototype, "threads", void 0), Q([j()], $.prototype, "activity", void 0), Q([j()], $.prototype, "receipt", void 0), Q([j()], $.prototype, "selectedReceiptId", void 0), Q([j()], $.prototype, "selectedGoals", void 0), Q([j()], $.prototype, "ignoredEntities", void 0), Q([j()], $.prototype, "ignoredEntityQuery", void 0), Q([j()], $.prototype, "ignoredEntityError", void 0), Q([j()], $.prototype, "ignoredDomains", void 0), Q([j()], $.prototype, "ignoredAreas", void 0), Q([j()], $.prototype, "ignoredLabels", void 0), Q([j()], $.prototype, "ignoredDomainQuery", void 0), Q([j()], $.prototype, "ignoredAreaQuery", void 0), Q([j()], $.prototype, "ignoredLabelQuery", void 0), Q([j()], $.prototype, "monthlyTokenBudget", void 0), Q([j()], $.prototype, "advisorMode", void 0), Q([j()], $.prototype, "scanDepth", void 0), Q([j()], $.prototype, "automationComplexity", void 0), Q([j()], $.prototype, "fixExistingFirst", void 0), Q([j()], $.prototype, "avoidNewHardware", void 0), Q([j()], $.prototype, "changePermissions", void 0), Q([j()], $.prototype, "quietStart", void 0), Q([j()], $.prototype, "quietEnd", void 0), Q([j()], $.prototype, "providerDraft", void 0), Q([j()], $.prototype, "modelDraft", void 0), Q([j()], $.prototype, "baseUrlDraft", void 0), Q([j()], $.prototype, "apiKeyDraft", void 0), Q([j()], $.prototype, "showConnectionAdvanced", void 0), Q([j()], $.prototype, "historyDays", void 0), Q([j()], $.prototype, "includeExactLocation", void 0), Q([j()], $.prototype, "schedule", void 0), Q([j()], $.prototype, "scheduleTime", void 0), Q([j()], $.prototype, "scheduleWeekday", void 0), Q([j()], $.prototype, "notifyNewSuggestions", void 0), Q([j()], $.prototype, "settingsNotice", void 0), Q([j()], $.prototype, "copied", void 0), Q([j()], $.prototype, "draftYaml", void 0), Q([j()], $.prototype, "draftValidation", void 0), Q([j()], $.prototype, "validating", void 0), Q([j()], $.prototype, "draftError", void 0), Q([j()], $.prototype, "dialog", void 0), Q([j()], $.prototype, "feedbackReason", void 0), Q([j()], $.prototype, "feedbackNote", void 0), Q([j()], $.prototype, "renameText", void 0), Q([j()], $.prototype, "pendingChange", void 0), Q([j()], $.prototype, "scanProfileEnabled", void 0), Q([j()], $.prototype, "scanProviderDraft", void 0), Q([j()], $.prototype, "scanModelDraft", void 0), Q([j()], $.prototype, "scanBaseUrlDraft", void 0), Q([j()], $.prototype, "scanApiKeyDraft", void 0), Q([j()], $.prototype, "diffLines", void 0), Q([j()], $.prototype, "diffError", void 0), Q([j()], $.prototype, "diffLoading", void 0), $ = Q([Fe("haos-ai-panel")], $);
+Q([Re({ attribute: !1 })], $.prototype, "hass", void 0), Q([Re({ attribute: !1 })], $.prototype, "panel", void 0), Q([j()], $.prototype, "overview", void 0), Q([j()], $.prototype, "tab", void 0), Q([j()], $.prototype, "filter", void 0), Q([j()], $.prototype, "selectedId", void 0), Q([j()], $.prototype, "loading", void 0), Q([j()], $.prototype, "busy", void 0), Q([j()], $.prototype, "dialogPending", void 0), Q([j()], $.prototype, "entityHighlight", void 0), Q([j()], $.prototype, "error", void 0), Q([j()], $.prototype, "preview", void 0), Q([j()], $.prototype, "progress", void 0), Q([j()], $.prototype, "chat", void 0), Q([j()], $.prototype, "chatText", void 0), Q([j()], $.prototype, "threadId", void 0), Q([j()], $.prototype, "threads", void 0), Q([j()], $.prototype, "activity", void 0), Q([j()], $.prototype, "receipt", void 0), Q([j()], $.prototype, "selectedReceiptId", void 0), Q([j()], $.prototype, "selectedGoals", void 0), Q([j()], $.prototype, "ignoredEntities", void 0), Q([j()], $.prototype, "ignoredEntityQuery", void 0), Q([j()], $.prototype, "ignoredEntityError", void 0), Q([j()], $.prototype, "ignoredDomains", void 0), Q([j()], $.prototype, "ignoredAreas", void 0), Q([j()], $.prototype, "ignoredLabels", void 0), Q([j()], $.prototype, "ignoredDomainQuery", void 0), Q([j()], $.prototype, "ignoredAreaQuery", void 0), Q([j()], $.prototype, "ignoredLabelQuery", void 0), Q([j()], $.prototype, "monthlyTokenBudget", void 0), Q([j()], $.prototype, "monthlyTokenBudgetInput", void 0), Q([j()], $.prototype, "advisorMode", void 0), Q([j()], $.prototype, "scanDepth", void 0), Q([j()], $.prototype, "automationComplexity", void 0), Q([j()], $.prototype, "fixExistingFirst", void 0), Q([j()], $.prototype, "avoidNewHardware", void 0), Q([j()], $.prototype, "changePermissions", void 0), Q([j()], $.prototype, "quietStart", void 0), Q([j()], $.prototype, "quietEnd", void 0), Q([j()], $.prototype, "providerDraft", void 0), Q([j()], $.prototype, "modelDraft", void 0), Q([j()], $.prototype, "baseUrlDraft", void 0), Q([j()], $.prototype, "apiKeyDraft", void 0), Q([j()], $.prototype, "showConnectionAdvanced", void 0), Q([j()], $.prototype, "historyDays", void 0), Q([j()], $.prototype, "includeExactLocation", void 0), Q([j()], $.prototype, "schedule", void 0), Q([j()], $.prototype, "scheduleTime", void 0), Q([j()], $.prototype, "scheduleWeekday", void 0), Q([j()], $.prototype, "notifyNewSuggestions", void 0), Q([j()], $.prototype, "settingsNotice", void 0), Q([j()], $.prototype, "copied", void 0), Q([j()], $.prototype, "draftYaml", void 0), Q([j()], $.prototype, "draftValidation", void 0), Q([j()], $.prototype, "validating", void 0), Q([j()], $.prototype, "draftError", void 0), Q([j()], $.prototype, "dialog", void 0), Q([j()], $.prototype, "feedbackReason", void 0), Q([j()], $.prototype, "feedbackNote", void 0), Q([j()], $.prototype, "renameText", void 0), Q([j()], $.prototype, "pendingChange", void 0), Q([j()], $.prototype, "scanProfileEnabled", void 0), Q([j()], $.prototype, "scanProviderDraft", void 0), Q([j()], $.prototype, "scanModelDraft", void 0), Q([j()], $.prototype, "scanBaseUrlDraft", void 0), Q([j()], $.prototype, "scanApiKeyDraft", void 0), Q([j()], $.prototype, "diffLines", void 0), Q([j()], $.prototype, "diffError", void 0), Q([j()], $.prototype, "diffLoading", void 0), $ = Q([Fe("haos-ai-panel")], $);
 //#endregion
 export { $ as HaosAiPanel };

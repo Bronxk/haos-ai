@@ -1383,4 +1383,66 @@ describe("haos-ai-panel", () => {
     }
   });
 
+  it("validates the monthly token budget instead of silently saving invalid values as 0", async () => {
+    const overview = makeOverview([]);
+    const send = vi.fn().mockImplementation((message: Record<string, any>) =>
+      Promise.resolve(
+        message.type === "haos_ai/preferences/update"
+          ? message.preferences
+          : overview,
+      ),
+    );
+    const panel = document.createElement("haos-ai-panel") as any;
+    document.body.append(panel);
+    panel.hass = { connection: { sendMessagePromise: send } };
+    await settle(panel);
+
+    const settingsTab = [
+      ...(panel.shadowRoot?.querySelectorAll(".tabs button") ?? []),
+    ].find((button) => button.textContent?.includes("Settings")) as HTMLElement;
+    settingsTab.click();
+    await panel.updateComplete;
+
+    const budgetInput = panel.shadowRoot?.querySelector(
+      '.settings-section.preferences input[type="number"]',
+    ) as HTMLInputElement | null;
+    const saveButton = [
+      ...(panel.shadowRoot?.querySelectorAll("ha-button") ?? []),
+    ].find((button) =>
+      button.textContent?.includes("Save advisor preferences"),
+    ) as HTMLElement & { disabled?: boolean };
+    expect(budgetInput).toBeTruthy();
+    expect(saveButton).toBeTruthy();
+
+    const expectedError =
+      "Enter a whole number of tokens between 0 and 100,000,000 (0 = no cap).";
+
+    for (const invalid of ["", "-5", "abc", "1.5", "1e400", "100000001"]) {
+      budgetInput!.value = invalid;
+      budgetInput!.dispatchEvent(new InputEvent("input", { bubbles: true }));
+      await panel.updateComplete;
+      expect(panel.shadowRoot?.textContent).toContain(expectedError);
+      expect(saveButton.hasAttribute("disabled")).toBe(true);
+    }
+
+    for (const [text, expected] of [
+      ["0", 0],
+      ["5000", 5000],
+    ] as const) {
+      budgetInput!.value = text;
+      budgetInput!.dispatchEvent(new InputEvent("input", { bubbles: true }));
+      await panel.updateComplete;
+      expect(panel.shadowRoot?.textContent).not.toContain(expectedError);
+      expect(saveButton.hasAttribute("disabled")).toBe(false);
+      saveButton.click();
+      await settle(panel);
+      const calls = send.mock.calls.filter(
+        ([payload]) => payload.type === "haos_ai/preferences/update",
+      );
+      const last = calls.at(-1)?.[0];
+      expect(last?.preferences?.monthly_token_budget).toBe(expected);
+      expect(typeof last?.preferences?.monthly_token_budget).toBe("number");
+    }
+  });
+
 });

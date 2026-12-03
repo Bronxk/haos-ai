@@ -321,6 +321,8 @@ const PANEL_STRINGS: Record<string, string> = {
     "Cap what HAOS AI may spend with your provider each calendar month.",
   "budget.field": "Token budget per month",
   "budget.unlimited": "0 means no cap",
+  "budget.invalid":
+    "Enter a whole number of tokens between 0 and 100,000,000 (0 = no cap).",
   "budget.used": "Used this month",
   "budget.remaining": "Remaining",
   "budget.requests": "Provider requests",
@@ -486,6 +488,7 @@ export class HaosAiPanel extends LitElement {
   @state() private ignoredAreaQuery = "";
   @state() private ignoredLabelQuery = "";
   @state() private monthlyTokenBudget = 0;
+  @state() private monthlyTokenBudgetInput = "0";
   @state() private advisorMode = "balanced";
   @state() private scanDepth = "standard";
   @state() private automationComplexity = "normal";
@@ -769,6 +772,7 @@ export class HaosAiPanel extends LitElement {
     this.ignoredAreas = [...(preferences.ignored_areas ?? [])];
     this.ignoredLabels = [...(preferences.ignored_labels ?? [])];
     this.monthlyTokenBudget = preferences.monthly_token_budget ?? 0;
+    this.monthlyTokenBudgetInput = String(this.monthlyTokenBudget);
     this.advisorMode = preferences.advisor_mode ?? "balanced";
     this.scanDepth = preferences.scan_depth ?? "standard";
     this.automationComplexity =
@@ -1077,8 +1081,27 @@ export class HaosAiPanel extends LitElement {
     }
   }
 
+  private parseMonthlyTokenBudget(raw: string): number | null {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const value = Number(trimmed);
+    if (!Number.isSafeInteger(value) || value < 0 || value > 100_000_000) {
+      return null;
+    }
+    return value;
+  }
+
+  private get budgetError(): string {
+    return this.parseMonthlyTokenBudget(this.monthlyTokenBudgetInput) === null
+      ? this.t("budget.invalid")
+      : "";
+  }
+
   private async savePreferences(): Promise<void> {
     if (!this.overview) return;
+    const budget = this.parseMonthlyTokenBudget(this.monthlyTokenBudgetInput);
+    if (budget === null) return;
+    this.monthlyTokenBudget = budget;
     this.busy = true;
     this.settingsNotice = "";
     try {
@@ -2886,7 +2909,7 @@ export class HaosAiPanel extends LitElement {
           ${this.renderBudgetSettings()}
           <div class="settings-action">
             <span>Used by future scans and conversations.</span>
-            <ha-button appearance="accent" ?disabled=${this.busy} @click=${this.savePreferences}>
+            <ha-button appearance="accent" ?disabled=${this.busy || Boolean(this.budgetError)} @click=${this.savePreferences}>
               <ha-icon icon="mdi:content-save-outline" slot="start"></ha-icon>
               Save advisor preferences
             </ha-button>
@@ -3257,6 +3280,7 @@ export class HaosAiPanel extends LitElement {
 
   private renderBudgetSettings() {
     const budget = this.budget;
+    const budgetError = this.budgetError;
     return html`
       <div class="settings-subsection">
         <h4>${this.t("budget.title")}</h4>
@@ -3267,17 +3291,22 @@ export class HaosAiPanel extends LitElement {
             <input
               type="number"
               min="0"
+              max="100000000"
               step="1000"
-              .value=${String(this.monthlyTokenBudget)}
+              aria-invalid=${budgetError ? "true" : "false"}
+              .value=${this.monthlyTokenBudgetInput}
               @input=${(event: InputEvent) => {
-                this.monthlyTokenBudget = Math.max(
-                  0,
-                  Number((event.target as HTMLInputElement).value) || 0,
-                );
+                const raw = (event.target as HTMLInputElement).value;
+                this.monthlyTokenBudgetInput = raw;
+                const parsed = this.parseMonthlyTokenBudget(raw);
+                if (parsed !== null) this.monthlyTokenBudget = parsed;
                 this.settingsNotice = "";
               }}
             />
             <small>${this.t("budget.unlimited")}</small>
+            ${budgetError
+              ? html`<p class="field-error" role="alert">${budgetError}</p>`
+              : nothing}
           </label>
           ${budget
             ? html`<label class="readonly-field">

@@ -70,6 +70,7 @@
     "budget_description": "Cap what HAOS AI may spend with your provider each calendar month.",
     "budget_field": "Token budget per month",
     "budget_unlimited": "0 means no cap",
+    "budget_invalid": "Enter a whole number of tokens between 0 and 100,000,000 (0 = no cap).",
     "budget_used": "Used this month",
     "budget_remaining": "Remaining",
     "budget_requests": "Provider requests",

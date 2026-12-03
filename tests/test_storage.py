@@ -1,5 +1,7 @@
 """Local advisor storage behavior tests."""
 
+import pytest
+
 from custom_components.haos_ai.models import (
     ChatMessage,
     Evidence,
@@ -310,9 +312,7 @@ def test_applied_marker_backfill_runs_once_and_spares_later_bookmarks() -> None:
     assert "applied_markers_backfilled" not in default_data()
     inner = _MemoryStore(_legacy_data())
     store = _loaded_store(inner)
-    assert (
-        store.get_suggestion("legacy-saved")["applied_change_id"] == "legacy-unknown"
-    )
+    assert store.get_suggestion("legacy-saved")["applied_change_id"] == "legacy-unknown"
     assert store.data["applied_markers_backfilled"] is True
 
     # The user bookmarks a fresh suggestion; the bookmark path saves the store.
@@ -327,8 +327,7 @@ def test_applied_marker_backfill_runs_once_and_spares_later_bookmarks() -> None:
     assert not fresh.get("applied_at")
     # A suggestion already locked as legacy-unknown stays locked.
     assert (
-        reloaded.get_suggestion("legacy-saved")["applied_change_id"]
-        == "legacy-unknown"
+        reloaded.get_suggestion("legacy-saved")["applied_change_id"] == "legacy-unknown"
     )
     assert reloaded.data["applied_markers_backfilled"] is True
 
@@ -489,3 +488,100 @@ def test_first_load_persists_the_backfill_flag_immediately() -> None:
     empty = _MemoryStore(None)
     _loaded_store(empty)
     assert empty.saves == 0  # a fresh install has nothing to persist yet
+
+
+def test_ws_preferences_update_validates_monthly_token_budget() -> None:
+    # websocket_api.py imports Home Assistant, which CI's unit job lacks.
+    pytest.importorskip("homeassistant")
+    import asyncio
+    from types import SimpleNamespace
+
+    from custom_components.haos_ai.const import DOMAIN, MAX_MONTHLY_TOKEN_BUDGET
+    from custom_components.haos_ai.runtime import HaosAIRuntime
+    from custom_components.haos_ai.websocket_api import ws_preferences_update
+
+    expected_error = (
+        "Enter a whole number of tokens between 0 and 100,000,000 (0 = no cap)."
+    )
+
+    class FakeConnection:
+        def __init__(self) -> None:
+            self.user = SimpleNamespace(is_admin=True)
+            self.result: tuple[int, dict] | None = None
+            self.error: tuple[int, str, str] | None = None
+            self.completed = asyncio.Event()
+
+        def send_result(self, msg_id: int, result: dict) -> None:
+            self.result = (msg_id, result)
+            self.completed.set()
+
+        def send_error(self, msg_id: int, code: str, message: str) -> None:
+            self.error = (msg_id, code, message)
+            self.completed.set()
+
+    async def exercise() -> None:
+        inner = _MemoryStore(None)
+        store = AdvisorStore.__new__(AdvisorStore)
+        store._store = inner  # type: ignore[assignment]
+        store.data = default_data()
+        store.data["preferences"]["monthly_token_budget"] = 12345
+        runtime = HaosAIRuntime(
+            entry=SimpleNamespace(data={}, options={}),
+            advisor=SimpleNamespace(),
+            store=store,
+        )
+        hass = SimpleNamespace(
+            data={DOMAIN: runtime},
+            async_create_background_task=lambda coro, *_a, **_kw: asyncio.create_task(
+                coro
+            ),
+        )
+
+        async def send(msg_id: int, budget: object) -> FakeConnection:
+            conn = FakeConnection()
+            ws_preferences_update(
+                hass,
+                conn,
+                {
+                    "id": msg_id,
+                    "type": "haos_ai/preferences/update",
+                    "preferences": {"monthly_token_budget": budget},
+                },
+            )
+            await asyncio.wait_for(conn.completed.wait(), timeout=2)
+            return conn
+
+        for idx, invalid in enumerate(
+            (
+                None,
+                "",
+                "5000",
+                True,
+                False,
+                -1,
+                -5,
+                1.5,
+                float("inf"),
+                float("nan"),
+                MAX_MONTHLY_TOKEN_BUDGET + 1,
+            ),
+            start=1,
+        ):
+            conn = await send(idx, invalid)
+            assert conn.result is None, (invalid, conn.result)
+            assert conn.error == (idx, "invalid_budget", expected_error), (
+                invalid,
+                conn.error,
+            )
+            assert inner.saves == 0
+            assert store.data["preferences"]["monthly_token_budget"] == 12345
+
+        for idx, valid in enumerate((0, 5000, MAX_MONTHLY_TOKEN_BUDGET), start=100):
+            conn = await send(idx, valid)
+            assert conn.error is None, (valid, conn.error)
+            assert conn.result is not None
+            assert conn.result[1]["monthly_token_budget"] == valid
+            assert store.data["preferences"]["monthly_token_budget"] == valid
+        assert inner.saves == 3
+
+    asyncio.run(exercise())
