@@ -22,16 +22,27 @@ from homeassistant.core import HomeAssistant
 sys.path.insert(0, "/workspace")
 
 from custom_components.haos_ai.automation_store import (  # noqa: E402
+    UNSUPPORTED_SHAPE_ERROR,
     async_get_automation,
     async_read_automations,
 )
-from custom_components.haos_ai.const import DOMAIN  # noqa: E402
+from custom_components.haos_ai.const import (  # noqa: E402
+    DOMAIN,
+    STORAGE_KEY,
+    STORAGE_VERSION,
+)
 from custom_components.haos_ai.runtime import HaosAIRuntime  # noqa: E402
 from custom_components.haos_ai.storage import (  # noqa: E402
+    AdvisorStore,
     content_hash,
+    default_data,
     suggestion_revision,
 )
-from custom_components.haos_ai.websocket_api import ws_change_apply  # noqa: E402
+from custom_components.haos_ai.websocket_api import (  # noqa: E402
+    ws_automation_current,
+    ws_change_apply,
+    ws_suggestion_update,
+)
 
 VALID = {
     "alias": "Hall light",
@@ -144,12 +155,12 @@ async def invoke(
         suggestion_revision(item) if expected_revision is None else expected_revision
     )
     if item.get("automation", {}).get("target_id"):
-        current = await async_get_automation(hass, item["automation"]["target_id"])
-        msg["expected_config_hash"] = (
-            content_hash(current)
-            if expected_config_hash is None
-            else expected_config_hash
-        )
+        if expected_config_hash is None:
+            current = await async_get_automation(
+                hass, item["automation"]["target_id"]
+            )
+            expected_config_hash = content_hash(current)
+        msg["expected_config_hash"] = expected_config_hash
     if operation is not None:
         msg["operation"] = operation
     if config is not None:
@@ -166,6 +177,150 @@ def install(hass: HomeAssistant, item: dict[str, Any]) -> FakeStore:
         entry=SimpleNamespace(data={}, options={}), advisor=None, store=store
     )
     return store
+
+
+async def call(
+    hass: HomeAssistant, connection: FakeConnection, handler: Any, msg: dict[str, Any]
+) -> None:
+    """Run one real decorated WebSocket command and wait for its reply."""
+    connection.reset()
+    result = handler(hass, connection, {"id": 1, **msg})
+    if inspect.isawaitable(result):
+        await result
+    await asyncio.wait_for(connection.completed.wait(), timeout=5)
+
+
+async def install_real_store(hass: HomeAssistant) -> AdvisorStore:
+    """Load the real AdvisorStore from disk, as an entry (re)load does."""
+    store = AdvisorStore(hass)
+    await store.async_load()
+    hass.data[DOMAIN] = HaosAIRuntime(
+        entry=SimpleNamespace(data={}, options={}), advisor=None, store=store
+    )
+    return store
+
+
+async def bookmark_survives_reload(hass: HomeAssistant) -> None:
+    """A bookmark plus a reload must not lock or invalidate an approval."""
+    from homeassistant.helpers.storage import Store
+
+    # Data written by a version before applied markers existed: one "saved"
+    # suggestion with no ledger entry (ambiguous) and one fresh draft.
+    legacy = default_data()
+    legacy["preferences"]["change_permissions"]["create_automations"] = True
+    legacy_item = suggestion("legacy-saved")
+    legacy_item["status"] = "saved"
+    legacy["suggestions"] = [legacy_item, suggestion("bookmark-e2e")]
+    await Store(hass, STORAGE_VERSION, STORAGE_KEY).async_save(legacy)
+
+    connection = FakeConnection()
+    store = await install_real_store(hass)
+    assert (
+        store.get_suggestion("legacy-saved")["applied_change_id"] == "legacy-unknown"
+    )
+    # The revision the panel received with the overview, before any bookmark.
+    reviewed = suggestion_revision(store.get_suggestion("bookmark-e2e"))
+    await call(
+        hass,
+        connection,
+        ws_suggestion_update,
+        {
+            "type": "haos_ai/suggestion/update",
+            "suggestion_id": "bookmark-e2e",
+            "status": "saved",
+        },
+    )
+    assert connection.error is None, connection.error
+
+    # Entry reload / restart: a new store reads the persisted file.
+    store = await install_real_store(hass)
+    bookmarked = store.get_suggestion("bookmark-e2e")
+    assert bookmarked["status"] == "saved"
+    assert not bookmarked.get("applied_change_id"), bookmarked
+    before = len(await async_read_automations(hass))
+    await invoke(
+        hass,
+        connection,
+        "bookmark-e2e",
+        operation="create_automation",
+        config=VALID,
+        expected_revision=reviewed,
+    )
+    assert connection.error is None, connection.error
+    assert connection.result[1]["applied"] is True
+    assert len(await async_read_automations(hass)) == before + 1
+    assert bookmarked["applied_change_id"] == store.data["applied_changes"][-1]["id"]
+
+    # The one-time legacy guess is not undone: that suggestion stays locked.
+    store = await install_real_store(hass)
+    await invoke(
+        hass, connection, "legacy-saved", operation="create_automation", config=VALID
+    )
+    assert connection.error is not None
+    assert connection.error[1] == "already_applied", connection.error
+    assert len(await async_read_automations(hass)) == before + 1
+
+
+async def unsupported_file_fails_closed(
+    hass: HomeAssistant, config_dir: str
+) -> None:
+    """A file HA accepts but HAOS AI cannot rewrite must stay byte-identical."""
+    from custom_components.haos_ai.context import ContextEngine
+
+    path = os.path.join(config_dir, "automations.yaml")
+    with open(path, "rb") as handle:
+        original_file = handle.read()
+    connection = FakeConnection()
+    shapes = {
+        "single mapping": (
+            "id: user-orig\nalias: User original\ntriggers:\n- trigger: state\n"
+            "  entity_id: binary_sensor.x\n  to: 'on'\nactions:\n"
+            "- action: light.turn_off\n  target:\n    entity_id: light.y\n"
+        ),
+        "list with a scalar": "- id: user-orig\n  alias: A\n- stray text\n",
+        "scalar": "stray text\n",
+    }
+    for label, text in shapes.items():
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        for identifier, target in (
+            ("shape-create", None),
+            ("shape-update", "user-orig"),
+        ):
+            item = suggestion(identifier, target_id=target)
+            shape_store = install(hass, item)
+            await invoke(
+                hass,
+                connection,
+                identifier,
+                config=VALID,
+                expected_config_hash="unused" if target else None,
+            )
+            assert connection.error is not None, (label, connection.result)
+            assert connection.error[1:] == (
+                "operation_failed",
+                UNSUPPORTED_SHAPE_ERROR,
+            ), (label, connection.error)
+            with open(path, encoding="utf-8") as handle:
+                assert handle.read() == text, label
+            assert shape_store.data["applied_changes"] == [], label
+            assert not item.get("applied_at") and not item.get("applied_change_id")
+            assert item["status"] == "new", label
+        # The diff preview gets a readable error, not a traceback.
+        await call(
+            hass,
+            connection,
+            ws_automation_current,
+            {"type": "haos_ai/automation/current", "automation_id": "user-orig"},
+        )
+        assert connection.error[1:] == (
+            "operation_failed",
+            UNSUPPORTED_SHAPE_ERROR,
+        ), (label, connection.error)
+        # A scan degrades to "no update targets" and logs a warning.
+        assert await ContextEngine(hass).async_editable_automation_ids() == set()
+    with open(path, "wb") as handle:
+        handle.write(original_file)
 
 
 async def run(config_dir: str) -> None:
@@ -444,6 +599,13 @@ async def run(config_dir: str) -> None:
         editable = await engine.async_editable_automation_ids()
     assert editable == file_ids, editable
     assert "package_only_automation" not in editable
+
+    # 11. Bookmark -> reload -> approve with the revision the panel reviewed.
+    await bookmark_survives_reload(hass)
+
+    # 12. An automations.yaml in a shape HAOS AI cannot rewrite fails closed.
+    await unsupported_file_fails_closed(hass, config_dir)
+    assert len(await async_read_automations(hass)) == len(file_ids) + 1
 
     await hass.async_stop(force=True)
     print("Automation apply smoke test OK")

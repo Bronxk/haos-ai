@@ -249,3 +249,213 @@ def test_recurrence_refreshes_action_and_invalidates_reviewed_revision() -> None
     moved = _recommendation("Fix this", kind=RecommendationKind.HYGIENE)
     moved.operation = ProposedOperation("remove_device", "device-a", "Moved", "entry-2")
     assert store.add_suggestions([moved]) == [moved]
+
+
+class _MemoryStore:
+    """Persist through a JSON round trip, like Home Assistant's Store."""
+
+    def __init__(self, data: dict | None) -> None:
+        import json
+
+        self._json = json
+        self.raw = None if data is None else json.dumps(data)
+        self.saves = 0
+
+    async def async_load(self) -> dict | None:
+        return None if self.raw is None else self._json.loads(self.raw)
+
+    async def async_save(self, data: dict) -> None:
+        self.saves += 1
+        self.raw = self._json.dumps(data)
+
+
+def _loaded_store(inner: _MemoryStore) -> AdvisorStore:
+    import asyncio
+
+    store = AdvisorStore.__new__(AdvisorStore)
+    store._store = inner  # type: ignore[assignment]
+    store.data = default_data()
+    asyncio.run(store.async_load())
+    return store
+
+
+def _legacy_data() -> dict:
+    """Persisted data from a version before applied markers existed."""
+    data = default_data()
+    data["suggestions"] = [
+        {"id": "legacy-saved", "status": "saved", "title": "Old"},
+        {"id": "fresh", "status": "new", "title": "New one"},
+    ]
+    return data
+
+
+def test_applied_marker_backfill_runs_once_and_spares_later_bookmarks() -> None:
+    import asyncio
+
+    assert "applied_markers_backfilled" not in default_data()
+    inner = _MemoryStore(_legacy_data())
+    store = _loaded_store(inner)
+    assert (
+        store.get_suggestion("legacy-saved")["applied_change_id"] == "legacy-unknown"
+    )
+    assert store.data["applied_markers_backfilled"] is True
+
+    # The user bookmarks a fresh suggestion; the bookmark path saves the store.
+    store.update_suggestion("fresh", "saved")
+    asyncio.run(store.async_save())
+
+    # Reload (options change / restart) from the persisted JSON.
+    reloaded = _loaded_store(inner)
+    fresh = reloaded.get_suggestion("fresh")
+    assert fresh["status"] == "saved"
+    assert not fresh.get("applied_change_id")
+    assert not fresh.get("applied_at")
+    # A suggestion already locked as legacy-unknown stays locked.
+    assert (
+        reloaded.get_suggestion("legacy-saved")["applied_change_id"]
+        == "legacy-unknown"
+    )
+    assert reloaded.data["applied_markers_backfilled"] is True
+
+
+def test_fresh_store_never_backfills_its_own_bookmarks() -> None:
+    import asyncio
+
+    inner = _MemoryStore(None)
+    store = _loaded_store(inner)
+    first = _recommendation("Bookmark me", kind=RecommendationKind.AUTOMATION)
+    store.add_suggestions([first])
+    store.update_suggestion(first.id, "saved")
+    asyncio.run(store.async_save())
+
+    reloaded = _loaded_store(inner)
+    assert reloaded.get_suggestion(first.id)["status"] == "saved"
+    assert not reloaded.get_suggestion(first.id).get("applied_change_id")
+
+
+def test_backfill_flag_survives_prune_and_save() -> None:
+    import asyncio
+
+    inner = _MemoryStore(_legacy_data())
+    store = _loaded_store(inner)
+    store._prune()
+    asyncio.run(store.async_save())
+    assert '"applied_markers_backfilled": true' in inner.raw
+
+
+def test_ledger_markers_still_backfill_after_the_one_time_guess() -> None:
+    """A ledger entry is a fact, not a guess: it keeps marking its suggestion."""
+    data = default_data()
+    data["applied_markers_backfilled"] = True
+    data["suggestions"] = [{"id": "s1", "status": "saved", "title": "Applied"}]
+    data["applied_changes"] = [
+        {
+            "id": "chg-9",
+            "suggestion_id": "s1",
+            "applied_at": "2026-12-01T00:00:00+00:00",
+        }
+    ]
+    store = _loaded_store(_MemoryStore(data))
+    assert store.get_suggestion("s1")["applied_change_id"] == "chg-9"
+    assert store.get_suggestion("s1")["applied_at"] == "2026-12-01T00:00:00+00:00"
+
+
+def test_bookkeeping_keeps_the_reviewed_revision() -> None:
+    from custom_components.haos_ai.storage import suggestion_revision
+
+    store = AdvisorStore.__new__(AdvisorStore)
+    store.data = default_data()
+    first = _recommendation("Review me", kind=RecommendationKind.AUTOMATION)
+    store.add_suggestions([first])
+    item = store.get_suggestion(first.id)
+    reviewed = suggestion_revision(item)
+
+    store.update_suggestion(first.id, "saved")
+    assert suggestion_revision(item) == reviewed
+    store.update_suggestion(first.id, "dismissed", "Not now")
+    assert suggestion_revision(item) == reviewed
+    store.update_suggestion(first.id, "new")
+    assert suggestion_revision(item) == reviewed
+    item["last_seen_at"] = "2026-12-03T00:00:00+00:00"
+    item["occurrences"] = 7
+    assert suggestion_revision(item) == reviewed
+    assert suggestion_revision({**item, "approval_revision": "x"}) == reviewed
+
+
+def test_content_changes_still_change_the_revision() -> None:
+    from custom_components.haos_ai.storage import suggestion_revision
+
+    store = AdvisorStore.__new__(AdvisorStore)
+    store.data = default_data()
+    first = _recommendation("Review me", kind=RecommendationKind.AUTOMATION)
+    store.add_suggestions([first])
+    item = store.get_suggestion(first.id)
+    reviewed = suggestion_revision(item)
+    for key, value in (
+        ("summary", "Other"),
+        ("rationale", "Other"),
+        ("evidence", []),
+        ("automation", {"config": {"alias": "x"}}),
+        ("operation", {"type": "remove_entity", "target_id": "sensor.x"}),
+        ("scan_id", "scan-2"),
+        ("confidence", 0.1),
+        ("brand_new_field", True),
+    ):
+        assert suggestion_revision({**item, key: value}) != reviewed, key
+
+
+def test_recurrence_does_not_merge_into_an_applied_suggestion() -> None:
+    from custom_components.haos_ai.models import AutomationProposal
+
+    for marker in (
+        {"applied_at": "2026-12-01T00:00:00+00:00", "applied_change_id": "chg-1"},
+        {"applied_change_id": "legacy-unknown"},
+    ):
+        store = AdvisorStore.__new__(AdvisorStore)
+        store.data = default_data()
+        first = _recommendation("Hall light", kind=RecommendationKind.AUTOMATION)
+        first.automation = AutomationProposal(config={"alias": "v1"})
+        store.add_suggestions([first])
+        applied = store.get_suggestion(first.id)
+        applied.update(status="saved", **marker)
+        snapshot = dict(applied)
+
+        recurring = _recommendation("Hall light", kind=RecommendationKind.AUTOMATION)
+        recurring.automation = AutomationProposal(config={"alias": "v2"})
+        assert store.add_suggestions([recurring]) == [recurring]
+        assert store.get_suggestion(first.id) == snapshot
+        assert store.get_suggestion(recurring.id)["automation"]["config"] == {
+            "alias": "v2"
+        }
+
+        # A later recurrence refreshes the open draft, not the applied one.
+        again = _recommendation("Hall light", kind=RecommendationKind.AUTOMATION)
+        again.automation = AutomationProposal(config={"alias": "v3"})
+        assert store.add_suggestions([again]) == []
+        assert store.get_suggestion(first.id) == snapshot
+        refreshed = store.get_suggestion(recurring.id)
+        assert refreshed["automation"]["config"] == {"alias": "v3"}
+        assert refreshed["occurrences"] == 2
+
+
+def test_recurrence_does_not_merge_into_a_ledger_applied_suggestion() -> None:
+    store = AdvisorStore.__new__(AdvisorStore)
+    store.data = default_data()
+    first = _recommendation("Clean up", kind=RecommendationKind.HYGIENE)
+    store.add_suggestions([first])
+    store.data["applied_changes"] = [{"id": "chg-1", "suggestion_id": first.id}]
+    recurring = _recommendation("Clean up", kind=RecommendationKind.HYGIENE)
+    assert store.add_suggestions([recurring]) == [recurring]
+    assert store.get_suggestion(first.id)["occurrences"] == 1
+
+
+def test_first_load_persists_the_backfill_flag_immediately() -> None:
+    inner = _MemoryStore(_legacy_data())
+    _loaded_store(inner)
+    assert inner.saves == 1
+    assert '"applied_markers_backfilled": true' in inner.raw
+    _loaded_store(inner)
+    assert inner.saves == 1  # later loads do not rewrite the store
+    empty = _MemoryStore(None)
+    _loaded_store(empty)
+    assert empty.saves == 0  # a fresh install has nothing to persist yet

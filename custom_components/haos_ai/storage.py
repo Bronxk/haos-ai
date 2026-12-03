@@ -45,10 +45,41 @@ def content_hash(value: Any) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+# Bookkeeping written by save/dismiss/restore and by recurrence counting. None
+# of it changes what an approval writes or the evidence a reviewer saw, so it
+# must not invalidate a reviewed approval. A denylist, not an allowlist: any
+# field added later stays bound to the revision until it is listed here.
+_REVISION_VOLATILE_KEYS = frozenset(
+    {
+        "approval_revision",
+        "status",
+        "dismissal_reason",
+        "last_seen_at",
+        "occurrences",
+    }
+)
+
+# Persisted top-level flag: the one-time "legacy-unknown" guess already ran.
+APPLIED_MARKERS_BACKFILLED = "applied_markers_backfilled"
+
+
 def suggestion_revision(item: dict[str, Any]) -> str:
     """Bind an approval to its complete reviewed evidence and action."""
     return content_hash(
-        {key: value for key, value in item.items() if key != "approval_revision"}
+        {
+            key: value
+            for key, value in item.items()
+            if key not in _REVISION_VOLATILE_KEYS
+        }
+    )
+
+
+def _is_applied(item: dict[str, Any], ledger_ids: set[str]) -> bool:
+    """Return whether an approval was already written for this suggestion."""
+    return bool(
+        item.get("applied_at")
+        or item.get("applied_change_id")
+        or str(item.get("id", "")) in ledger_ids
     )
 
 
@@ -212,14 +243,26 @@ class AdvisorStore:
                 for item in loaded.get("applied_changes", [])
                 if isinstance(item, dict)
             ]
+        first_backfill = not self.data.get(APPLIED_MARKERS_BACKFILLED)
         self._migrate_applied_markers()
         self._prune()
+        if first_backfill and isinstance(loaded, dict):
+            # Persist the one-time guess and its flag right away, so a restart
+            # before the next regular save cannot repeat it.
+            await self._store.async_save(self.data)
 
     def _migrate_applied_markers(self) -> None:
         """Backfill applied markers on suggestions approved before they existed.
 
-        Idempotent: suggestions that already carry a marker are left alone.
+        A ledger entry is a fact and is copied onto its suggestion on every
+        load. Locking a ``saved`` suggestion without a ledger entry is a guess
+        about data written before markers existed, so it runs exactly once per
+        store: afterwards ``saved`` is only a bookmark, and every approval sets
+        its own marker. The persisted flag is absent in older data and in
+        ``default_data()``, so ``{**default_data(), **loaded}`` cannot skip it.
+        Suggestions already locked as ``legacy-unknown`` stay locked.
         """
+        guess_once = not self.data.get(APPLIED_MARKERS_BACKFILLED)
         ledger = {
             str(entry.get("suggestion_id")): entry
             for entry in self.data.get("applied_changes", [])
@@ -233,10 +276,12 @@ class AdvisorStore:
             if entry := ledger.get(str(item.get("id", ""))):
                 item["applied_at"] = entry.get("applied_at")
                 item["applied_change_id"] = entry.get("id")
-            elif item.get("status") == "saved":
+            elif guess_once and item.get("status") == "saved":
                 # Cannot tell a bookmark from an applied one: stay locked, as
                 # before, without inventing a timestamp.
                 item["applied_change_id"] = "legacy-unknown"
+        if guess_once:
+            self.data[APPLIED_MARKERS_BACKFILLED] = True
 
     async def async_save(self) -> None:
         self._prune()
@@ -366,10 +411,18 @@ class AdvisorStore:
     ) -> list[Recommendation]:
         """Persist new suggestions and refresh recurrence data for known ones."""
         existing = {item.get("id") for item in self.data["suggestions"]}
+        ledger_ids = {
+            str(entry.get("suggestion_id"))
+            for entry in self.data.get("applied_changes", [])
+            if isinstance(entry, dict) and entry.get("suggestion_id")
+        }
+        # An applied suggestion is a closed record: refreshing it would swap in
+        # a draft that can never be approved and keep it from being pruned. A
+        # recurrence of it becomes a new suggestion instead.
         fingerprints = {
             _suggestion_fingerprint(item): item
             for item in self.data["suggestions"]
-            if isinstance(item, dict)
+            if isinstance(item, dict) and not _is_applied(item, ledger_ids)
         }
         added: list[Recommendation] = []
         for item in suggestions:
