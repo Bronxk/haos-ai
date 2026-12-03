@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import sys
 from types import SimpleNamespace
 from typing import Any
@@ -25,7 +26,7 @@ from custom_components.haos_ai.websocket_api import ws_change_apply  # noqa: E40
 class FakeStore:
     """Hold one synthetic operation and record persistence calls."""
 
-    def __init__(self, entity_id: str) -> None:
+    def __init__(self, entity_id: str, identity: dict[str, Any]) -> None:
         self.data = {
             "preferences": {
                 "change_permissions": {
@@ -43,6 +44,7 @@ class FakeStore:
                 "type": "remove_entity",
                 "target_id": entity_id,
                 "label": "Synthetic orphan",
+                **identity,
             },
         }
         self.save_count = 0
@@ -124,6 +126,86 @@ async def invoke(
     await asyncio.wait_for(connection.completed.wait(), timeout=2)
 
 
+def identity_of(entry: er.RegistryEntry) -> dict[str, Any]:
+    """Return the registry identity a scan records for remove_entity."""
+    return {
+        "unique_id": entry.unique_id,
+        "platform": entry.platform,
+        "entity_config_entry_id": entry.config_entry_id,
+    }
+
+
+class CaptureLog(logging.Handler):
+    """Collect records logged by the WebSocket module."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.DEBUG)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Store one record."""
+        self.records.append(record)
+
+
+async def save_failure_still_reports_success(
+    hass: HomeAssistant, registry: er.EntityRegistry
+) -> None:
+    """A history save failing after the removal must not report an error."""
+    entry = registry.async_get_or_create(
+        "sensor",
+        "haos_ai_test",
+        "save-failure-orphan",
+        suggested_object_id="haos_ai_save_failure_orphan",
+    )
+    store = FakeStore(entry.entity_id, identity_of(entry))
+    store.data["preferences"]["change_permissions"]["remove_entities"] = True
+
+    async def failing_save() -> None:
+        store.save_count += 1
+        raise OSError("disk full")
+
+    store.async_save = failing_save  # type: ignore[method-assign]
+    hass.data[DOMAIN] = HaosAIRuntime(
+        entry=SimpleNamespace(data={}, options={}),
+        advisor=None,
+        store=store,
+    )
+    capture = CaptureLog()
+    logger = logging.getLogger("custom_components.haos_ai.websocket_api")
+    logger.addHandler(capture)
+    try:
+        connection = FakeConnection(admin=True)
+        await invoke(hass, connection, confirm=True)
+    finally:
+        logger.removeHandler(capture)
+    assert connection.error is None, connection.error
+    assert connection.result is not None
+    payload = connection.result[1]
+    assert payload["applied"] is True
+    assert payload["operation"] == "remove_entity"
+    assert payload["applied_change"]["target_id"] == entry.entity_id
+    assert payload["warning"] == (
+        "Removed, but HAOS AI could not record it in its history: "
+        "OSError: disk full"
+    ), payload
+    assert registry.async_get(entry.entity_id) is None
+    assert store.save_count == 1
+    errors = [
+        record
+        for record in capture.records
+        if record.levelno >= logging.ERROR and record.exc_info
+    ]
+    assert errors, "the failed history save was not logged"
+    assert isinstance(errors[0].exc_info[1], OSError)
+
+    # The in-memory applied marker blocks a second approval.
+    connection.reset()
+    await invoke(hass, connection, confirm=True)
+    assert connection.error is not None
+    assert connection.error[1] == "already_applied", connection.error
+    assert store.save_count == 1
+
+
 async def main() -> None:
     """Exercise every fail-closed gate before one synthetic removal."""
     hass = HomeAssistant("/tmp/haos-ai-change-safety")
@@ -140,7 +222,7 @@ async def main() -> None:
         suggested_object_id="haos_ai_synthetic_orphan",
     )
     entity_id = entry.entity_id
-    store = FakeStore(entity_id)
+    store = FakeStore(entity_id, identity_of(entry))
     hass.data[DOMAIN] = HaosAIRuntime(
         entry=SimpleNamespace(data={}, options={}),
         advisor=None,
@@ -189,6 +271,66 @@ async def main() -> None:
     store.data["preferences"]["change_permissions"]["remove_entities"] = True
 
     hass.states.async_remove(entity_id)
+
+    # A suggestion stored before the registry identity was recorded cannot
+    # prove it still targets the reviewed entry, so it is refused.
+    reviewed = dict(store.suggestion["operation"])
+    store.suggestion["operation"] = {
+        key: value
+        for key, value in reviewed.items()
+        if key not in {"unique_id", "platform", "entity_config_entry_id"}
+    }
+    connection.reset()
+    await invoke(hass, connection, confirm=True)
+    assert connection.error is not None
+    assert connection.error[1] == "stale_suggestion", connection.error
+    assert "changed since it was reviewed" in connection.error[2]
+    assert registry.async_get(entity_id) is not None
+    store.suggestion["operation"] = reviewed
+
+    # The reviewed entry is gone and another integration registered the same
+    # entity_id (no state yet): approval must not delete the foreign entry.
+    registry.async_remove(entity_id)
+    foreign = registry.async_get_or_create(
+        "sensor",
+        "other_integration",
+        "foreign-unique-id",
+        suggested_object_id="haos_ai_synthetic_orphan",
+    )
+    assert foreign.entity_id == entity_id
+    connection.reset()
+    await invoke(hass, connection, confirm=True)
+    assert connection.error is not None
+    assert connection.error[1] == "stale_suggestion", connection.error
+    still = registry.async_get(entity_id)
+    assert still is not None and still.unique_id == "foreign-unique-id"
+    assert store.save_count == 0
+    assert not store.data.get("applied_changes")
+
+    # The same platform with a different unique_id is just as foreign.
+    registry.async_remove(entity_id)
+    sibling = registry.async_get_or_create(
+        "sensor",
+        "haos_ai_test",
+        "another-unique-id",
+        suggested_object_id="haos_ai_synthetic_orphan",
+    )
+    assert sibling.entity_id == entity_id
+    connection.reset()
+    await invoke(hass, connection, confirm=True)
+    assert connection.error is not None
+    assert connection.error[1] == "stale_suggestion", connection.error
+    assert registry.async_get(entity_id).unique_id == "another-unique-id"
+
+    # The reviewed entry itself (same identity) is still removable.
+    registry.async_remove(entity_id)
+    restored = registry.async_get_or_create(
+        "sensor",
+        "haos_ai_test",
+        "synthetic-orphan",
+        suggested_object_id="haos_ai_synthetic_orphan",
+    )
+    assert restored.entity_id == entity_id
     connection.reset()
     await invoke(hass, connection, confirm=True)
     # The response also carries the ledger entry recorded for this approval.
@@ -203,6 +345,9 @@ async def main() -> None:
     assert registry.async_get(entity_id) is None
     assert store.suggestion["status"] == "saved"
     assert store.save_count == 1
+    assert "warning" not in payload
+
+    await save_failure_still_reports_success(hass, registry)
 
     await hass.async_stop(force=True)
     print("Change safety smoke test OK")

@@ -10,6 +10,7 @@ from typing import Any
 from homeassistant.components.automation import (
     DATA_COMPONENT as AUTOMATION_COMPONENT,
 )
+from homeassistant.components.automation import automations_with_device
 from homeassistant.const import __version__ as HA_VERSION
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import (
@@ -115,6 +116,42 @@ def device_config_entry_ids(device: Any) -> list[str]:
         return [str(entry_id)] if entry_id else []
     legacy = getattr(device, "config_entries", None) or ()
     return [str(entry) for entry in legacy]
+
+
+def _config_mentions_device(value: Any, device_id: str) -> bool:
+    """Return whether a raw automation config names ``device_id``."""
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if key == "device_id" and (
+                item == device_id
+                or (isinstance(item, list | tuple) and device_id in item)
+            ):
+                return True
+            if _config_mentions_device(item, device_id):
+                return True
+        return False
+    if isinstance(value, list | tuple):
+        return any(_config_mentions_device(item, device_id) for item in value)
+    return False
+
+
+def automations_using_device(hass: HomeAssistant, device_id: str) -> list[str]:
+    """Return every automation that references a device, ignored ones included.
+
+    Home Assistant's ``automations_with_device`` only sees automations that
+    loaded: one whose device trigger failed validation (typical while the
+    device's integration is down) reports no references at all, yet removing
+    the device would break it for good. Its raw config is scanned as well.
+    Privacy exclusions deliberately do not apply: this guards a removal.
+    """
+    found = set(automations_with_device(hass, device_id))
+    component = hass.data.get(AUTOMATION_COMPONENT)
+    if component is not None:
+        for automation in component.entities:
+            raw = getattr(automation, "raw_config", None)
+            if raw and _config_mentions_device(raw, device_id):
+                found.add(automation.entity_id)
+    return sorted(found)
 
 
 class ContextEngine:
@@ -940,6 +977,9 @@ class ContextEngine:
                 not entity_ids
                 or any(entity_id in states for entity_id in entity_ids)
                 or any(entity_id in disabled_entity_ids for entity_id in entity_ids)
+                # Device triggers, conditions and actions bind to the device
+                # id; removing it would break those automations permanently.
+                or automations_using_device(self.hass, device.id)
             ):
                 continue
             config_entry_ids = device_config_entry_ids(device)

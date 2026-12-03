@@ -653,6 +653,13 @@ class Advisor:
                         and target_id in evidence_ids
                         and (target_id, config_entry_id) in removable_devices
                     )
+                    entity_entry = (
+                        er.async_get(self.hass).async_get(target_id)
+                        if operation_valid and operation_type == "remove_entity"
+                        else None
+                    )
+                    if operation_type == "remove_entity" and entity_entry is None:
+                        operation_valid = False
                     if operation_valid:
                         operation = ProposedOperation(
                             type=operation_type,
@@ -662,6 +669,17 @@ class Advisor:
                             )[:160],
                             config_entry_id=config_entry_id[:80] or None,
                         )
+                        if entity_entry is not None:
+                            # Bound from the live registry, never from the
+                            # model. Stored in full (not truncated) because
+                            # approval compares it exactly. It is not added to
+                            # the provider-facing candidates: unique_ids are
+                            # often MAC addresses or serial numbers.
+                            operation.unique_id = str(entity_entry.unique_id)
+                            operation.platform = str(entity_entry.platform)
+                            operation.entity_config_entry_id = (
+                                entity_entry.config_entry_id or None
+                            )
                 recommendations.append(
                     Recommendation(
                         title=str(raw.get("title", "Untitled suggestion"))[:120],

@@ -81,6 +81,13 @@ class ProposedOperation:
     target_id: str
     label: str
     config_entry_id: str | None = None
+    # remove_entity only: the registry entry's identity when it was reviewed.
+    # An entity_id can be reused by another integration once the reviewed
+    # entry is gone, so approval re-checks these against the live entry.
+    # Suggestions stored before these existed have none and are refused.
+    unique_id: str | None = None
+    platform: str | None = None
+    entity_config_entry_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -142,6 +149,21 @@ class Recommendation:
                 config_entry_id=(
                     str(raw_operation["config_entry_id"])
                     if raw_operation.get("config_entry_id")
+                    else None
+                ),
+                unique_id=(
+                    str(raw_operation["unique_id"])
+                    if raw_operation.get("unique_id")
+                    else None
+                ),
+                platform=(
+                    str(raw_operation["platform"])
+                    if raw_operation.get("platform")
+                    else None
+                ),
+                entity_config_entry_id=(
+                    str(raw_operation["entity_config_entry_id"])
+                    if raw_operation.get("entity_config_entry_id")
                     else None
                 ),
             )

@@ -12,12 +12,13 @@ import inspect
 import os
 import sys
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from homeassistant import bootstrap, loader
 from homeassistant.core import HomeAssistant
+from homeassistant.util.yaml import dump as yaml_dump
 
 sys.path.insert(0, "/workspace")
 
@@ -321,6 +322,264 @@ async def unsupported_file_fails_closed(
         assert await ContextEngine(hass).async_editable_automation_ids() == set()
     with open(path, "wb") as handle:
         handle.write(original_file)
+
+
+OWNER_DOMAIN = "haos_ai_fake_owner"
+
+
+def removal(identifier: str, operation: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": identifier,
+        "status": "new",
+        "title": "Remove a stale registry entry",
+        "kind": "hygiene",
+        "operation": operation,
+    }
+
+
+async def device_removal_respects_automations(
+    hass: HomeAssistant, config_dir: str
+) -> None:
+    """A device used by an automation is neither proposed nor removed.
+
+    The registries and the automation component are real. Only the owning
+    integration is stubbed: a config entry that supports device removal and
+    its ``async_remove_config_entry_device`` hook.
+    """
+    from homeassistant.components.automation import automations_with_device
+    from homeassistant.config_entries import ConfigEntry
+    from homeassistant.helpers import device_registry as dr
+    from homeassistant.helpers import entity_registry as er
+
+    from custom_components.haos_ai.advisor import Advisor
+    from custom_components.haos_ai.context import (
+        ContextEngine,
+        automations_using_device,
+    )
+
+    entry = ConfigEntry(
+        data={},
+        discovery_keys=MappingProxyType({}),
+        domain=OWNER_DOMAIN,
+        minor_version=1,
+        options={},
+        source="user",
+        subentries_data=None,
+        title="Fake owner",
+        unique_id=None,
+        version=1,
+    )
+    object.__setattr__(entry, "supports_remove_device", True)
+    hass.config_entries._entries[entry.entry_id] = entry
+    devices = dr.async_get(hass)
+    entities = er.async_get(hass)
+
+    def stale_device(name: str) -> str:
+        device = devices.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(OWNER_DOMAIN, name)},
+            name=name,
+        )
+        # An entity without state: the device looks stale to a scan.
+        entities.async_get_or_create(
+            "sensor",
+            OWNER_DOMAIN,
+            f"{name}-sensor",
+            config_entry=entry,
+            device_id=device.id,
+        )
+        return device.id
+
+    loaded_id = stale_device("loaded-user")
+    broken_id = stale_device("broken-user")
+    free_id = stale_device("free")
+
+    path = os.path.join(config_dir, "automations.yaml")
+    with open(path, "rb") as handle:
+        original_file = handle.read()
+    rows = await async_read_automations(hass)
+    rows.append(
+        {
+            "id": "uses-device-target",
+            "alias": "Uses a device as action target",
+            "triggers": [{"trigger": "time", "at": "06:00:00"}],
+            "actions": [
+                {"action": "light.turn_on", "target": {"device_id": loaded_id}}
+            ],
+        }
+    )
+    # The device trigger fails validation (its integration is not loaded),
+    # so the automation is unavailable and reports no referenced devices.
+    rows.append(
+        {
+            "id": "uses-device-trigger",
+            "alias": "Uses a device trigger",
+            "triggers": [
+                {
+                    "trigger": "device",
+                    "device_id": broken_id,
+                    "domain": OWNER_DOMAIN,
+                    "type": "pressed",
+                }
+            ],
+            "actions": [{"action": "light.turn_on"}],
+        }
+    )
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(yaml_dump(rows))
+    await hass.services.async_call("automation", "reload", blocking=True)
+    await hass.async_block_till_done()
+    try:
+        assert automations_with_device(hass, loaded_id), "fixture not loaded"
+        assert automations_with_device(hass, broken_id) == []
+        assert automations_using_device(hass, loaded_id) == [
+            "automation.uses_a_device_as_action_target"
+        ]
+        assert automations_using_device(hass, broken_id) == [
+            "automation.uses_a_device_trigger"
+        ]
+        assert automations_using_device(hass, free_id) == []
+
+        # The scan only offers the unreferenced device.
+        engine = ContextEngine(hass)
+        stale = engine.hygiene_candidates()["stale_devices"]
+        assert [row["device_id"] for row in stale] == [free_id], stale
+
+        # A model proposal for a referenced device is dropped; a remove_entity
+        # proposal is bound to the live registry entry's identity, which never
+        # reaches the provider-facing candidates.
+        orphan = entities.async_get_or_create(
+            "sensor",
+            OWNER_DOMAIN,
+            "orphan-identity",
+            config_entry=entry,
+            suggested_object_id="haos_ai_identity_orphan",
+        )
+        candidates = engine.hygiene_candidates()
+        assert "orphan-identity" not in str(candidates), candidates
+        advisor = Advisor.__new__(Advisor)
+        advisor.hass = hass
+        advisor.context = engine
+
+        def proposal(source_type: str, target: str, **extra: Any) -> dict:
+            return {
+                "kind": "hygiene",
+                "title": f"Remove {target}",
+                "summary": "s",
+                "rationale": "r",
+                "evidence": [
+                    {
+                        "source_type": source_type,
+                        "source_id": target,
+                        "observation": "stale",
+                    }
+                ],
+                "operation": {"target_id": target, "label": target, **extra},
+            }
+
+        parsed = await advisor._async_parse_recommendations(
+            {
+                "recommendations": [
+                    proposal(
+                        "entity",
+                        orphan.entity_id,
+                        type="remove_entity",
+                        unique_id="model-supplied",
+                        config_entry_id="model-entry",
+                    ),
+                    proposal(
+                        "device",
+                        loaded_id,
+                        type="remove_device",
+                        config_entry_id=entry.entry_id,
+                    ),
+                    proposal(
+                        "device",
+                        free_id,
+                        type="remove_device",
+                        config_entry_id=entry.entry_id,
+                    ),
+                ]
+            },
+            "scan",
+            "receipt",
+            max_hygiene=8,
+        )
+        operations = {item.title: item.operation for item in parsed}
+        entity_operation = operations[f"Remove {orphan.entity_id}"]
+        assert entity_operation is not None
+        assert entity_operation.unique_id == "orphan-identity"
+        assert entity_operation.platform == OWNER_DOMAIN
+        assert entity_operation.entity_config_entry_id == entry.entry_id
+        assert operations[f"Remove {loaded_id}"] is None, operations
+        assert operations[f"Remove {free_id}"] is not None, operations
+        entities.async_remove(orphan.entity_id)
+
+        connection = FakeConnection()
+        for device_id in (loaded_id, broken_id):
+            install(
+                hass,
+                removal(
+                    f"remove-{device_id}",
+                    {
+                        "type": "remove_device",
+                        "target_id": device_id,
+                        "label": "Stale device",
+                        "config_entry_id": entry.entry_id,
+                    },
+                ),
+            )
+            await invoke(
+                hass, connection, f"remove-{device_id}", operation="remove_device"
+            )
+            assert connection.error is not None, connection.result
+            assert connection.error[1:] == (
+                "operation_failed",
+                "1 automation(s) still use this device; remove or edit them first",
+            ), connection.error
+            assert devices.async_get(device_id) is not None
+
+        removed: list[str] = []
+
+        async def remove_hook(hass: HomeAssistant, config_entry: Any, device: Any):
+            removed.append(device.id)
+            return True
+
+        integration = SimpleNamespace(
+            async_get_component=AsyncMock(
+                return_value=SimpleNamespace(
+                    async_remove_config_entry_device=remove_hook
+                )
+            )
+        )
+        store = install(
+            hass,
+            removal(
+                "remove-free",
+                {
+                    "type": "remove_device",
+                    "target_id": free_id,
+                    "label": "Stale device",
+                    "config_entry_id": entry.entry_id,
+                },
+            ),
+        )
+        with patch(
+            "custom_components.haos_ai.websocket_api.loader.async_get_integration",
+            AsyncMock(return_value=integration),
+        ):
+            await invoke(hass, connection, "remove-free", operation="remove_device")
+        assert connection.error is None, connection.error
+        assert connection.result[1]["applied"] is True
+        assert "warning" not in connection.result[1]
+        assert removed == [free_id]
+        assert devices.async_get(free_id) is None
+        assert store.data["applied_changes"][0]["target_id"] == free_id
+    finally:
+        with open(path, "wb") as handle:
+            handle.write(original_file)
+        await hass.services.async_call("automation", "reload", blocking=True)
+        await hass.async_block_till_done()
 
 
 async def run(config_dir: str) -> None:
@@ -637,6 +896,9 @@ async def run(config_dir: str) -> None:
 
     # 11. Bookmark -> reload -> approve with the revision the panel reviewed.
     await bookmark_survives_reload(hass)
+
+    # 11b. A device referenced by an automation is not proposed or removed.
+    await device_removal_respects_automations(hass, config_dir)
 
     # 12. An automations.yaml in a shape HAOS AI cannot rewrite fails closed.
     await unsupported_file_fails_closed(hass, config_dir)

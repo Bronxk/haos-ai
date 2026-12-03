@@ -63,6 +63,56 @@ def test_proposed_operation_round_trip() -> None:
     assert restored.operation.config_entry_id == "entry-123"
 
 
+def test_remove_entity_identity_round_trip() -> None:
+    recommendation = Recommendation(
+        title="Remove orphan",
+        summary="The entity has no state.",
+        rationale="Its integration no longer provides it.",
+        kind=RecommendationKind.HYGIENE,
+        evidence=[Evidence("entity", "sensor.old", "No state")],
+        confidence=0.9,
+        impact="low",
+        operation=ProposedOperation(
+            type="remove_entity",
+            target_id="sensor.old",
+            label="Old sensor",
+            unique_id="aa:bb:cc:dd:ee:ff-temperature",
+            platform="old_integration",
+            entity_config_entry_id="entry-9",
+        ),
+    )
+
+    serialized = recommendation.to_dict()
+    assert serialized["operation"]["unique_id"] == "aa:bb:cc:dd:ee:ff-temperature"
+    restored = Recommendation.from_dict(serialized)
+
+    assert restored.operation is not None
+    assert restored.operation.unique_id == "aa:bb:cc:dd:ee:ff-temperature"
+    assert restored.operation.platform == "old_integration"
+    assert restored.operation.entity_config_entry_id == "entry-9"
+
+
+def test_legacy_remove_entity_without_identity_still_loads() -> None:
+    restored = Recommendation.from_dict(
+        {
+            "id": "legacy",
+            "title": "Remove orphan",
+            "kind": "hygiene",
+            "operation": {
+                "type": "remove_entity",
+                "target_id": "sensor.old",
+                "label": "Old sensor",
+            },
+        }
+    )
+
+    assert restored.operation is not None
+    assert restored.operation.target_id == "sensor.old"
+    assert restored.operation.unique_id is None
+    assert restored.operation.platform is None
+    assert restored.operation.entity_config_entry_id is None
+
+
 def _recommendation(kind: RecommendationKind, title: str) -> Recommendation:
     return Recommendation(
         title=title,

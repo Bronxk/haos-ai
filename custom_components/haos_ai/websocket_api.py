@@ -49,7 +49,7 @@ from .const import (
     PROVIDERS,
     SCHEDULES,
 )
-from .context import device_config_entry_ids
+from .context import automations_using_device, device_config_entry_ids
 from .models import AppliedChange, RecommendationStatus, utcnow_iso
 from .providers import create_provider
 from .providers.base import ProviderAuthError, ProviderError, normalize_base_url
@@ -530,6 +530,11 @@ async def _async_apply_change(
             connection.send_result(msg["id"], result)
             return
         if operation_type == "remove_entity":
+            if not _has_entity_identity(operation):
+                # Reviewed before the identity was recorded: the entity_id
+                # alone cannot prove it is still the same registry entry.
+                connection.send_error(msg["id"], "stale_suggestion", _ENTITY_CHANGED)
+                return
             if hass.states.get(target_id):
                 raise HomeAssistantError(
                     "Entity is active again; run a new scan before removing it"
@@ -537,6 +542,11 @@ async def _async_apply_change(
             registry = er.async_get(hass)
             if (entity_entry := registry.async_get(target_id)) is None:
                 raise HomeAssistantError("Entity registry entry no longer exists")
+            if not _entity_identity_matches(operation, entity_entry):
+                # The reviewed entry is gone and another integration registered
+                # the same entity_id; deleting it would remove a foreign entry.
+                connection.send_error(msg["id"], "stale_suggestion", _ENTITY_CHANGED)
+                return
             if entity_entry.disabled_by:
                 raise HomeAssistantError(
                     "Entity is disabled, not orphaned; run a new scan"
@@ -568,6 +578,13 @@ async def _async_apply_change(
             config_entry_ids = set(device_config_entry_ids(device))
             if config_entry_id not in config_entry_ids:
                 raise HomeAssistantError("Device ownership changed; run a new scan")
+            if users := automations_using_device(hass, target_id):
+                # Device triggers, conditions and actions bind to the device
+                # id, so removing it would break them permanently.
+                raise HomeAssistantError(
+                    f"{len(users)} automation(s) still use this device; "
+                    "remove or edit them first"
+                )
             integration = await loader.async_get_integration(
                 hass, config_entry.domain
             )
@@ -587,6 +604,14 @@ async def _async_apply_change(
                     device_registry.async_update_device(
                         target_id, remove_config_entry_id=config_entry_id
                     )
+    except Exception as err:
+        _fail(connection, msg["id"], err)
+        return
+    # The registry change has happened and cannot be undone from here, so
+    # nothing below may report the approval as failed.
+    result: dict[str, Any] = {"applied": True, "operation": operation_type}
+    applied: dict[str, Any] = {}
+    try:
         applied = runtime.store.record_applied_change(
             AppliedChange(
                 kind=operation_type,
@@ -596,18 +621,54 @@ async def _async_apply_change(
                 suggestion_title=str(suggestion.get("title", ""))[:120],
             )
         )
-        _mark_applied(runtime, msg["suggestion_id"], suggestion, applied)
-        await runtime.store.async_save()
-        connection.send_result(
-            msg["id"],
-            {
-                "applied": True,
-                "operation": operation_type,
-                "applied_change": applied,
-            },
-        )
     except Exception as err:
-        _fail(connection, msg["id"], err)
+        _LOGGER.exception(
+            "Removed %s but could not add it to the applied-change ledger",
+            target_id,
+        )
+        result["warning"] = _record_warning(err)
+    try:
+        # Marks the stored suggestion in memory first, so a second approval is
+        # refused as already applied even if the save below fails.
+        _mark_applied(runtime, msg["suggestion_id"], suggestion, applied)
+    except Exception as err:
+        _LOGGER.exception("Removed %s but could not mark it applied", target_id)
+        suggestion["applied_at"] = utcnow_iso()
+        result.setdefault("warning", _record_warning(err))
+    try:
+        await runtime.store.async_save()
+    except Exception as err:
+        _LOGGER.exception(
+            "Removed %s but could not save the HAOS AI history", target_id
+        )
+        result.setdefault("warning", _record_warning(err))
+    result["applied_change"] = applied
+    connection.send_result(msg["id"], result)
+
+
+_ENTITY_CHANGED = "This entity changed since it was reviewed; run a new scan"
+
+
+def _has_entity_identity(operation: dict[str, Any]) -> bool:
+    """Return whether a remove_entity operation recorded its registry entry."""
+    return bool(operation.get("unique_id")) and bool(operation.get("platform"))
+
+
+def _entity_identity_matches(operation: dict[str, Any], entry: Any) -> bool:
+    """Return whether the live registry entry is the one that was reviewed."""
+    return (
+        str(operation.get("unique_id")) == str(entry.unique_id)
+        and str(operation.get("platform")) == str(entry.platform)
+        and (operation.get("entity_config_entry_id") or None)
+        == (entry.config_entry_id or None)
+    )
+
+
+def _record_warning(err: Exception) -> str:
+    """Describe a failed history write after the registry change succeeded."""
+    detail = str(err).strip()[:120]
+    reason = f"{type(err).__name__}: {detail}" if detail else type(err).__name__
+    return f"Removed, but HAOS AI could not record it in its history: {reason}"
 
 
 @websocket_api.websocket_command(
